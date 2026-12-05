@@ -273,6 +273,30 @@ Loopback → DAC の経路だけを単体で確認したい場合：
 speaker-test -D hw:CARD=Loopback,DEV=0 -c 2 -r 48000 -F S32_LE
 ```
 
+**AirPlay で、接続でき、ジャケットも出るのに、音が出ない場合**
+
+ファイアウォール（`ufw`）が AirPlay の音を遮断している可能性があります。接続とジャケットは TCP（ポート 5000）で通りますが、音そのものは UDP（ポート 6000〜6011）で届くためです。iPhone / Mac は音を **IPv6 のリンクローカルアドレス（`fe80::`）** で送ることが多く、IPv4 の許可だけでは足りません。
+
+Qji は AirPlay の起動時に `ufw` が有効かどうかを調べ、足りないルールがあれば、実行するコマンドを表示します（設定は変更しません）。表示されたコマンドを実行してください。手動で設定する場合は、次のとおりです（`192.168.0.0/16` はお使いのLANに合わせて変更してください）。
+
+```bash
+sudo ufw allow from 192.168.0.0/16 to any port 5000 proto tcp
+sudo ufw allow from 192.168.0.0/16 to any port 6000:6011 proto udp
+sudo ufw allow from fe80::/10 to any port 5000 proto tcp
+sudo ufw allow from fe80::/10 to any port 6000:6011 proto udp
+```
+
+`fe80::/10` は、ルーターを越えない、同じLAN内だけを指します。IPv6 を無効にしている場合は、後ろの2行は不要です。受信機「Qji」が iPhone / Mac の一覧に出ない場合は、`sudo ufw allow 5353/udp` も試してください。
+
+遮断されているかどうかは、次のコマンドで確かめられます。AirPlay で再生を試したあとに実行し、`PROTO=UDP` と `DPT=6001`〜`6011` の行が出ていれば、これが原因です。
+
+```bash
+sudo ufw logging on
+sudo journalctl -k --since "10 min ago" | grep "UFW BLOCK" | grep "PROTO=UDP"
+```
+
+この案内を表示したくない場合は、案内に出る質問で `s` を入力してください（`~/.config/qji_ufw_airplay_notice_off` が作られます。このファイルを削除すると、再び表示されます）。
+
 **YouTube Music が再生できない場合**（`403` エラーが出る、すぐに曲が終わってしまう、など）
 
 YouTube 側の仕様変更により、`yt-dlp` が古いままだと再生できなくなります。まず、次のコマンドで `yt-dlp` を更新してください。
