@@ -9,9 +9,15 @@ scipy            # 信号処理
 yt-dlp           # YouTube Music 再生（必須）
 ytmusicapi       # YouTube Music ライブラリ連携（任意・推奨）
 requests         # Qobuz / SoundCloud / YouTube Music のHTTP通信
+numpy            # ソフトウェア・ゲイン（音量調整）
+pillow           # ジャケット画像の合成・QjiDSP コントロールの表示
+qrcode           # Now Playingミラーの接続用QRコード
 
 # CamillaDSPのPythonバインディング（PyPI未公開のためgit経由）
 # pip install git+https://github.com/HEnquist/pycamilladsp.git --break-system-packages
+
+# QjiDSP コントロール(qji_gui.py)には、OSのパッケージ python3-tk も必要です:
+#   sudo apt install python3-tk
 
 # 以下は任意機能（音声操作）に必要。使わない場合は省略可:
 # vosk

@@ -37,10 +37,9 @@ DEFAULT_LOUD = True
 RULES_ENABLED = True    # 曲名などからの自動選択(記憶が無い曲だけに働く)
 
 # ★ wobble側(余韻・揺らぎ・音量連動)が、この制御ファイルを読む構成かどうか。
-#   False: [e] は「楽器EQ・SIのEQ・曲/アルバムの記憶」だけを扱う(静的版wobble用)。
-#   (v7/v8は制御ファイルを読むwobbleなので、現在の既定は True)
+#   False: [e] は「楽器EQ・SIのEQ・曲/アルバムの記憶」だけを扱う(v7は静的版。公開版の既定)。
 #          [w][n][f][l] と、余韻/揺らぎ/音量連動の表示は出さない。
-#   True : read_ctl() を読む反応型wobbleを組み合わせる構成(v7/v8はこちら)。
+#   True : read_ctl() を読む反応型wobbleを組み合わせる構成(将来の拡張用)。
 WOBBLE_LINK = True
 
 # ── wobble側が受け取る既定値(=リセット状態) ─────────────────────────
@@ -407,11 +406,14 @@ RULES = [
 
 # ── 音場別の既定(記憶も曲名ルールも無い曲にだけ働く) ───────────────────────
 # (DSP音場の番号, フィルタープリセット名, シーンキー, 段階1〜3)
-#   V7 または V8 で、かつ フィルターが musikverein([c]キーで選択/ジャンル自動判定/保存済みプロファイルのどれでも可)
-#   のときだけ「ヴァイオリンを美しく・弱」を既定にする。それ以外の音場では何も付けない。
+#   V7/V8 かつ フィルターが musikverein([c]キーで選択/ジャンル自動判定/保存済みプロファイルのどれでも可)
+#   のときは「ヴァイオリンを美しく・弱」、フィルターが jazz のときは「ジャズ・ベース(ピチカート)を美しく・弱」を
+#   既定にする。それ以外の音場・フィルターでは何も付けない。
 CONTEXT_DEFAULTS = [
     ('7', 'musikverein', 'v', 1),
     ('8', 'musikverein', 'v', 1),
+    ('7', 'jazz', 'j', 1),
+    ('8', 'jazz', 'j', 1),
 ]
 
 
@@ -531,6 +533,55 @@ MEM_GUIDE = ("💾 今の設定を記憶: [1]この曲  [2]このアルバム全
              "   記憶を消す:     [3]この曲  [4]このアルバム全体")
 
 
+def memory_status():
+    """GUI補助アプリ用: 今の曲/アルバムに音場プリセットの記憶があるか。
+    ローカル曲の再生中でなければ can_save=False。"""
+    path = _cur.get('path')
+    if not path:
+        return {'can_save': False, 'track': False, 'album': False, 'album_name': '', 'title': ''}
+    d = _load_prefs() or _empty_prefs()
+    return {'can_save': True, 'track': path in d['tracks'], 'album': _cur['album_key'] in d['albums'],
+            'album_name': _cur['album_name'], 'title': _cur['title']}
+
+
+def memory_op(op, say=print, mark_saved=True):
+    """[e]→[m] メニューの 1〜4 と同じ処理を、キー入力なしで行う(キー操作とGUI補助アプリで共用)。
+    op: 'save_track'(この曲に記憶) / 'save_album'(アルバム全体に記憶) /
+        'forget_track'(この曲の記憶を消す) / 'forget_album'(アルバム全体の記憶を消す)
+    戻り値: 'saved' / 'forgotten' / 'none'(その記憶は無い) / 'failed' / 'no_track' / 'invalid'
+    mark_saved=False なら、qji側の「ジャケット表示へ戻す」用の印(consume_saved)を立てない(GUI用)。"""
+    if not _cur['path']:
+        say("   ⚠️ 記憶できる曲がありません(ローカルの曲の再生中のみ)")
+        return 'no_track'
+    if op not in ('save_track', 'save_album', 'forget_track', 'forget_album'):
+        return 'invalid'
+    d = _prefs_for_write()
+    if op in ('save_track', 'save_album'):
+        table, key = ('tracks', _cur['path']) if op == 'save_track' else ('albums', _cur['album_key'])
+        d[table][key] = _current_record()
+        ok = _save_prefs(d)
+        if ok:
+            _state['source'] = 'track' if op == 'save_track' else 'album'
+            _state['reason'] = ''
+            what = 'この曲' if op == 'save_track' else f"アルバム「{_cur['album_name']}」"
+            if mark_saved:
+                _cur['saved'] = True
+            say(f"   💾 {what}に記憶しました: {_derive()['label']}")
+            return 'saved'
+        say("   ⚠️ 記憶の保存に失敗しました")
+        return 'failed'
+    table, key = ('tracks', _cur['path']) if op == 'forget_track' else ('albums', _cur['album_key'])
+    if d[table].pop(key, None) is None:
+        say("   (その記憶はありません)")
+        return 'none'
+    if _save_prefs(d):
+        _state['source'] = 'manual'
+        say("   🗑 記憶を消しました(次回からは自動ルール/既定に戻ります)")
+        return 'forgotten'
+    say("   ⚠️ 記憶の更新に失敗しました")
+    return 'failed'
+
+
 def _memory_menu(say, timeout):
     if not _cur['path']:
         say("   ⚠️ 記憶できる曲がありません(ローカルの曲の再生中のみ)")
@@ -540,28 +591,73 @@ def _memory_menu(say, timeout):
     if sub not in ('1', '2', '3', '4'):
         say("   (キャンセル)" if sub is None else "   (該当なし)")
         return
-    d = _prefs_for_write()
-    if sub in ('1', '2'):
-        table, key = ('tracks', _cur['path']) if sub == '1' else ('albums', _cur['album_key'])
-        d[table][key] = _current_record()
-        ok = _save_prefs(d)
-        if ok:
-            _state['source'] = 'track' if sub == '1' else 'album'
-            _state['reason'] = ''
-            what = 'この曲' if sub == '1' else f"アルバム「{_cur['album_name']}」"
-            _cur['saved'] = True
-            say(f"   💾 {what}に記憶しました: {_derive()['label']}")
-        else:
-            say("   ⚠️ 記憶の保存に失敗しました")
-    else:
-        table, key = ('tracks', _cur['path']) if sub == '3' else ('albums', _cur['album_key'])
-        if d[table].pop(key, None) is None:
-            say("   (その記憶はありません)")
-        elif _save_prefs(d):
-            _state['source'] = 'manual'
-            say("   🗑 記憶を消しました(次回からは自動ルール/既定に戻ります)")
-        else:
-            say("   ⚠️ 記憶の更新に失敗しました")
+    memory_op({'1': 'save_track', '2': 'save_album', '3': 'forget_track', '4': 'forget_album'}[sub], say)
+
+
+# ── 曲を持たない再生(AirPlay等)用 ───────────────────────────────────────
+# AirPlayは「曲」が無いので、[e]→[m] の曲/アルバム記憶は使えない。かわりに qji.py 側の [m] で、
+# 音場プリセットの現在値を snapshot() で取り出して名前付きで保存し、apply_snapshot() で戻す。
+def detach_track(reset=True):
+    """曲を持たない再生に入るとき: 直前のローカル曲との紐づけを外す(前の曲へ誤って記憶されるのを防ぐ)。
+    reset=True なら音場プリセットも既定状態(揺らぎ・音量連動ON)へ戻す。"""
+    _cur.update(path=None, title='', album_key=None, album_name='', saved=False)
+    _si_override.update(path=None, eq=None)
+    if reset:
+        _reset_state()
+    try:
+        publish()
+    except Exception:
+        pass
+
+
+def clear_si_override():
+    """[x]メニューが前のローカル曲に結びつけた「SIのEQ確定値」を外す。"""
+    _si_override.update(path=None, eq=None)
+
+
+def current_label():
+    """現在の音場プリセットの表示名(例: 'ヴァイオリンを美しく(弱) + 揺らぎ + 音量連動')"""
+    return _derive()['label']
+
+
+def snapshot():
+    """現在の音場プリセットの状態を dict で返す(保存用)。"""
+    return {'scene': _state['scene'], 'level': _state['level'],
+            'flutter': bool(_state['flutter']), 'loud': bool(_state['loud']),
+            'si_off': bool(_state.get('si_off'))}
+
+
+def snapshot_label(rec):
+    """snapshot() の dict の表示名。"""
+    rec = rec if isinstance(rec, dict) else {}
+    labels = []
+    sc = SCENES.get(rec.get('scene'))
+    if sc:
+        lv = rec.get('level', 1)
+        lv = lv if isinstance(lv, int) and 1 <= lv <= len(_levels_for(rec.get('scene'))) else 1
+        labels.append(f"{sc['label']}({LEVEL_NAMES[lv - 1]})")
+    if WOBBLE_LINK and rec.get('flutter'):
+        labels.append('揺らぎ')
+    if WOBBLE_LINK and rec.get('loud'):
+        labels.append('音量連動')
+    if rec.get('si_off'):
+        labels.append('SIのEQなし')
+    return ' + '.join(labels) if labels else 'ノーマル'
+
+
+def apply_snapshot(rec, source='manual'):
+    """snapshot() で保存した状態を戻し、wobbleへ反映する(楽器EQ分はフィルター再構築から効く)。"""
+    rec = rec if isinstance(rec, dict) else {}
+    sc = rec.get('scene')
+    sc = sc if sc in SCENES else None
+    lv = rec.get('level', 1)
+    lv = lv if isinstance(lv, int) and 1 <= lv <= len(_levels_for(sc) if sc else LEVELS) else 1
+    _state.update(scene=sc, level=lv,
+                  flutter=bool(rec.get('flutter', DEFAULT_FLUTTER)),
+                  loud=bool(rec.get('loud', DEFAULT_LOUD)),
+                  si_off=bool(rec.get('si_off', False)),
+                  source=source, reason='')
+    return publish()
 
 
 # ── キー操作(2段): [e] → w/n/v/o/f/l/r ───────────────────────────────
@@ -615,7 +711,7 @@ def status_lines(si=None):
     L.append("   記憶         : " + ('・'.join(have) + 'に記憶あり' if have else 'なし'))
     if src == 'manual':
         L.append("   ※未保存: 次の曲では記憶/自動ルール/既定に戻ります。残すなら [e]→[m]")
-    L.append("   ※楽器EQは次の曲か[r]再読込から反映" + (" / 余韻・揺らぎはV7のみ" if WOBBLE_LINK else ""))
+    L.append("   ※楽器EQは次の曲か[r]再読込から反映" + (" / 余韻・揺らぎはV7/v8のみ" if WOBBLE_LINK else ""))
     return L
 
 

@@ -77,9 +77,10 @@ echo "  2. Pythonライブラリ／yt-dlp[default]の更新（YouTube Music再�
 echo "  3. CamillaDSP本体のインストール"
 echo "  4. deno（YouTube Music再生の安定化に使用）のインストール"
 echo "  5. 仮想サウンドカード(snd-aloop)の設定"
-echo "  6. ${QJI_DIR}/ へQji本体一式＋DSP関連ファイル（音場v1〜v8・音場プリセット）を配置"
+echo "  6. ${QJI_DIR}/ へQji本体一式＋DSP関連ファイル（音場v1〜v8・音場プリセット）・Sonia Intelligence・QjiDSPコントロール(GUI)を配置"
 echo "  7. 既存ファイルをDSP対応版に更新（旧版は自動バックアップ）"
 echo "  8. USB出力デジタルノイズ対策（USB-Noise-Guard）のセットアップ（任意・root権限）"
+echo "  9. デスクトップに「QjiDSP コントロール」アイコンを作成"
 echo ""
 read -rp "続行しますか？ [Y/n] " answer
 case "$answer" in
@@ -93,12 +94,12 @@ step "必要パッケージのインストール"
 
 if command -v apt >/dev/null 2>&1; then
     sudo apt update
-    sudo apt install -y ffmpeg alsa-utils python3-pip python3-dev wget curl unzip git
+    sudo apt install -y ffmpeg alsa-utils libportaudio2 feh imagemagick sox python3-pip python3-dev python3-tk wget curl unzip git
 elif command -v dnf >/dev/null 2>&1; then
-    sudo dnf install -y ffmpeg alsa-utils python3-pip python3-devel wget curl unzip git
+    sudo dnf install -y ffmpeg alsa-utils portaudio feh ImageMagick sox python3-pip python3-devel python3-tkinter wget curl unzip git
 else
     warn "対応していないパッケージマネージャーです。"
-    echo "   ffmpeg, alsa-utils, python3-pip, python3-dev, wget, curl, unzip を手動でインストールしてください。"
+    echo "   ffmpeg, alsa-utils, feh, imagemagick, sox, python3-pip, python3-dev, python3-tk, wget, curl, unzip を手動でインストールしてください。"
 fi
 ok "基本パッケージの確認完了"
 
@@ -118,9 +119,9 @@ if pip install --help 2>/dev/null | grep -q -- "--break-system-packages"; then
     PIP_FLAGS="--break-system-packages"
 fi
 
-pip install $PIP_FLAGS soundfile scipy
+pip install $PIP_FLAGS soundfile scipy mutagen pillow qrcode
 pip install $PIP_FLAGS "git+https://github.com/HEnquist/pycamilladsp.git"
-ok "soundfile / scipy / pycamilladsp のインストール完了"
+ok "soundfile / scipy / mutagen / pillow / qrcode / pycamilladsp のインストール完了"
 
 # ★ yt-dlp は "yt-dlp[default]" で入れる。[default] を付けると、YouTubeの
 #   署名解読に必要な部品(yt-dlp-ejs)も一緒に入る。付けないと、YouTube側の
@@ -128,10 +129,19 @@ ok "soundfile / scipy / pycamilladsp のインストール完了"
 #   （JS実行環境のdenoは、後段のステップ4で導入する）
 YTDLP_SPEC="yt-dlp[default]"
 
+# pipが ~/.local/bin に入れた yt-dlp を、このスクリプト内で見つけられるようにする。
+# （まっさらなOSでは ~/.local/bin が未作成でPATHに無く、「見つかりません」と誤判定して
+#   sudoでの全体更新に進み、aptで入れたcertifiと衝突してエラー停止していた）
+export PATH="$HOME/.local/bin:$PATH"
+hash -r
+if ! grep -qs 'HOME/.local/bin' "$HOME/.bashrc"; then
+    printf '\nexport PATH="$HOME/.local/bin:$PATH"\n' >> "$HOME/.bashrc"
+fi
+
 # 1回目: ユーザー権限で更新（sudoなし）
 if ! pip install -U $PIP_FLAGS "$YTDLP_SPEC"; then
     warn "ユーザー権限での yt-dlp 更新に失敗しました。sudo で再試行します。"
-    sudo pip3 install --upgrade $PIP_FLAGS "$YTDLP_SPEC"
+    sudo pip3 install --upgrade --ignore-installed $PIP_FLAGS "$YTDLP_SPEC"
 fi
 
 # ★ 機器によっては、以前 sudo で入れた(または apt で入れた)古い yt-dlp が
@@ -144,7 +154,7 @@ PATH_YTDLP_VER="$(yt-dlp --version 2>/dev/null || true)"
 if [ -n "$PIP_YTDLP_VER" ] && [ "$PIP_YTDLP_VER" != "$PATH_YTDLP_VER" ]; then
     warn "PATH上のyt-dlp(${PATH_YTDLP_VER:-見つかりません})が、pipで入れた版(${PIP_YTDLP_VER})と異なります。"
     warn "古い版が優先されている可能性があるため、システム全体へ sudo で更新します。"
-    sudo pip3 install --upgrade $PIP_FLAGS "$YTDLP_SPEC"
+    sudo pip3 install --upgrade --ignore-installed $PIP_FLAGS "$YTDLP_SPEC" || warn "sudo での yt-dlp 更新に失敗しました。続行します。"
     hash -r
     PIP_YTDLP_VER="$(python3 -c 'import yt_dlp.version as v; print(v.__version__)' 2>/dev/null || true)"
     PATH_YTDLP_VER="$(yt-dlp --version 2>/dev/null || true)"
@@ -331,7 +341,25 @@ backup_and_install "qji_soundcloud_browser.py"
 backup_and_install "qji_ytmusic.py"
 backup_and_install "qji_ytmusic_browser.py"
 backup_and_install "usb_noise_guard.py"
+backup_and_install "qji_gui.py"
 backup_and_install "install_usb_audio_optimize.sh"
+
+# --- Sonia Intelligence（ジャンル適応型EQ・音響プリセット・ホール選択）---
+# qji.py は「自分と同じフォルダー」の sonia_intelligence/ を読み込む。
+# 個人の学習データ(~/.config/sonia/ 以下)はここでは触らない。
+if [ -d "$SCRIPT_DIR/sonia_intelligence" ]; then
+    if [ -d "$QJI_DIR/sonia_intelligence" ]; then
+        SI_BACKUP="$QJI_DIR/sonia_intelligence.bak_$(date +%Y%m%d_%H%M%S)"
+        cp -a "$QJI_DIR/sonia_intelligence" "$SI_BACKUP"
+        ok "既存の sonia_intelligence をバックアップしました: $SI_BACKUP"
+    fi
+    mkdir -p "$QJI_DIR/sonia_intelligence"
+    cp "$SCRIPT_DIR"/sonia_intelligence/*.py "$QJI_DIR/sonia_intelligence/"
+    [ -f "$SCRIPT_DIR/sonia_intelligence/DESIGN.md" ] && cp "$SCRIPT_DIR/sonia_intelligence/DESIGN.md" "$QJI_DIR/sonia_intelligence/"
+    ok "Sonia Intelligence を配置しました: $QJI_DIR/sonia_intelligence"
+else
+    warn "sonia_intelligence フォルダーが同梱パッケージに見つかりません。ジャンル適応型EQ（SI）は無効になります。"
+fi
 
 # 古いバイトコードキャッシュが残っていると変更が反映されないことがあるため削除
 if [ -d "$QJI_DIR/__pycache__" ]; then
@@ -487,6 +515,51 @@ else
 fi
 
 # -------------------------------------------------------------
+# ステップ8: 「QjiDSP コントロール」(GUI)のデスクトップアイコン作成
+# -------------------------------------------------------------
+step "QjiDSP コントロール（GUI）のデスクトップアイコンを作成"
+
+if [ -f "$QJI_DIR/qji_gui.py" ]; then
+    GUI_DESKTOP_DIR="$(xdg-user-dir DESKTOP 2>/dev/null)"
+    [ -z "$GUI_DESKTOP_DIR" ] && GUI_DESKTOP_DIR="$HOME/Desktop"
+    mkdir -p "$GUI_DESKTOP_DIR"
+
+    # Qji本体・アップデート確認アイコンと同じ方式で、絶対パスを埋め込んで生成する
+    GUI_DESKTOP_FILE="$GUI_DESKTOP_DIR/QjiDSPコントロール.desktop"
+    cat > "$GUI_DESKTOP_FILE" <<EOF
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=QjiDSP コントロール
+Name[ja]=QjiDSP コントロール
+Name[en]=QjiDSP Control
+GenericName=QjiDSP Controller
+Comment=Qji（奏在）をボタンで起動・操作します（音源選択・音場切替・フィルター・音量）
+Exec=python3 "${QJI_DIR}/qji_gui.py"
+Path=${QJI_DIR}
+Icon=multimedia-player
+Terminal=false
+StartupNotify=false
+Categories=AudioVideo;Audio;Player;
+Keywords=Qji;QjiDSP;CamillaDSP;コントロール;リモコン;
+EOF
+    chmod +x "$GUI_DESKTOP_FILE"
+    if command -v gio >/dev/null 2>&1; then
+        gio set "$GUI_DESKTOP_FILE" "metadata::trusted" true >/dev/null 2>&1 || true
+    fi
+    # アプリケーションメニューにも登録（失敗しても続行）
+    python3 "$QJI_DIR/qji_gui.py" --install-launcher >/dev/null 2>&1 || true
+    ok "デスクトップに「QjiDSP コントロール」アイコンを作成しました"
+
+    python3 -c "import tkinter" >/dev/null 2>&1 \
+        || warn "tkinter が見つかりません。次を実行してください: sudo apt install python3-tk（Fedora系: sudo dnf install python3-tkinter）"
+    python3 -c "import PIL" >/dev/null 2>&1 \
+        || warn "Pillow が見つかりません（ジャケット表示に必要）。次を実行してください: pip install pillow $PIP_FLAGS"
+else
+    warn "qji_gui.py が見つからないため、コントロールのアイコンは作成しませんでした。"
+fi
+
+# -------------------------------------------------------------
 # ステップ8: デスクトップアイコンの更新確認
 # -------------------------------------------------------------
 step "デスクトップアイコンの確認"
@@ -495,7 +568,7 @@ DESKTOP_DIR="$(xdg-user-dir DESKTOP 2>/dev/null)"
 [ -z "$DESKTOP_DIR" ] && DESKTOP_DIR="$HOME/Desktop"
 
 if [ -d "$DESKTOP_DIR" ] && ls "$DESKTOP_DIR"/*.desktop >/dev/null 2>&1; then
-    ok "既存のQjiデスクトップアイコンをそのまま使用できます（起動先: ${QJI_DIR}/qji.py）"
+    ok "デスクトップアイコンを確認しました（Qji本体の起動先: ${QJI_DIR}/qji.py）"
 else
     warn "デスクトップアイコンが見つかりません。Qji本体インストーラーで作成されたアイコンをご利用ください。"
 fi
@@ -505,7 +578,7 @@ fi
 # -------------------------------------------------------------
 step "動作確認"
 
-for pyfile in camilladsp_test/qji_field_ctl.py camilladsp_test/wobble_v7.py camilladsp_test/wobble_v8.py qji.py qji_qobuzdsp.py qji_qobuz_browser.py qji_soundcloud.py qji_soundcloud_browser.py qji_ytmusic.py qji_ytmusic_browser.py usb_noise_guard.py; do
+for pyfile in camilladsp_test/qji_field_ctl.py camilladsp_test/wobble_v7.py camilladsp_test/wobble_v8.py qji.py qji_qobuzdsp.py qji_qobuz_browser.py qji_soundcloud.py qji_soundcloud_browser.py qji_ytmusic.py qji_ytmusic_browser.py usb_noise_guard.py qji_gui.py sonia_intelligence/profile_db.py sonia_intelligence/filter_builder.py sonia_intelligence/acoustic_spaces.py sonia_intelligence/genre_presets.py sonia_intelligence/feedback_interpreter.py; do
     if [ -f "$QJI_DIR/$pyfile" ]; then
         python3 -c "import ast; ast.parse(open('$QJI_DIR/$pyfile').read())" \
             && ok "$pyfile 構文チェックOK" \
@@ -523,6 +596,20 @@ done
 
 python3 -c "import camilladsp; print('  pycamilladsp 動作確認OK')" 2>/dev/null || \
     warn "pycamilladsp のインポートに失敗しました"
+
+# Sonia Intelligence が読み込めるか確認（qji.py と同じ方法）
+if python3 - "$QJI_DIR" << 'PYEOF' 2>/dev/null
+import sys, os
+sys.path.insert(0, os.path.join(sys.argv[1], "sonia_intelligence"))
+from profile_db import SoniaIntelligence
+from filter_builder import build_filter_chain
+from acoustic_spaces import get_space
+PYEOF
+then
+    ok "Sonia Intelligence 読み込み確認OK"
+else
+    warn "Sonia Intelligence を読み込めませんでした（SIなしで動作します。$QJI_DIR/sonia_intelligence を確認してください）"
+fi
 
 # ★ 音場v7/v8は、Auxフェーダー（Volumeフィルター）を再生中に動かします。
 #   古いCamillaDSP／pycamilladspだと、v7/v8の設定が読めない・揺らぎが動かないことがあります。
@@ -556,9 +643,13 @@ echo -e "${GREEN}${BOLD}========================================================
 echo -e "${GREEN}${BOLD}  🎉 QjiDSPのインストールが完了しました！${RESET}"
 echo -e "${GREEN}${BOLD}============================================================${RESET}"
 echo ""
+if [ ! -f "$HOME/music_mood_db.json" ]; then
+    warn "音楽ライブラリー（データベース）がまだ作られていません。ラジオ・Qobuz・AirPlay・DLNA はそのまま使えます。"
+    warn "ローカル音源を再生するには、Qji本体の「音楽ライブラリー構築」を実行してください。"
+fi
 echo "  起動方法:"
-echo "    既存のQjiデスクトップアイコンからそのまま起動できます"
-echo "    （手動の場合: cd ${QJI_DIR} && python3 qji.py）"
+echo "    デスクトップの「QjiDSP コントロール」アイコンから、ボタンでQjiを起動・操作できます"
+echo "    （従来どおり、Qji本体のアイコンやターミナル（cd ${QJI_DIR} && python3 qji.py）からも起動できます）"
 echo ""
 echo "  起動後、出力デバイスで「Loopback」を選択すると、"
 echo "  8つの3D音響モード（v1〜v8）を選べるようになります。"

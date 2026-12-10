@@ -21,9 +21,9 @@ Qji.py - 日本語対応改善版（エンコーディング強化）+ プリセ
 - v8 実態感ホール(v5ベース): 響きが濃く実体感が強い。wobble_v8.py と ~/qjidsp_backup_v8/spatial_final.yml が必要
 - 再生中の [e] で音場プリセット(楽器・声楽・揺らぎ・音量連動・記憶)を操作（qji_field_ctl.py が必要。未導入でも動作します）
 
-【追加機能】フォルダー再生のジャケット連続表示
-- フォルダー再生中は曲間で feh を閉じず、合成画像を差し替えるだけで次の曲へ移ります（曲間でデスクトップやターミナルが見えません）
-- 従来動作に戻す場合は COVER_SEAMLESS_FOLDER = False にしてください
+【QjiDSP 2.0.0】
+- GUI補助アプリ「QjiDSP コントロール」(qji_gui.py)に対応。Qjiの起動・音源選択・音場切替・フィルター・音量などをボタンで操作できます
+- Sonia Intelligence(sonia_intelligence/ フォルダー)を同梱。ジャンルに合わせたEQの自動調整と、[x]/[h] の音響プリセット・ホール選択に使います
 """
 
 import os
@@ -67,7 +67,7 @@ try:
                       #   （カーソル位置制御による上書き更新）と競合して
                       #   画面が乱れる・文字化けする原因になっていた。
     VOICE_RECOGNITION_AVAILABLE = True
-except ImportError:
+except (ImportError, OSError):  # OSError: sounddevice present but PortAudio missing
     VOICE_RECOGNITION_AVAILABLE = False
 
 # 音声認識の有効/無効フラグ（--no-voice オプションで False に設定可能）
@@ -347,6 +347,9 @@ DSP_VENUE_LABELS = {
     '0': '⚪ DSPバイパス(素通し)',
 }  # ★ ジャケット画面バッジ表示用ラベル
 _dsp_venue_before_bypass = None  # ★ [0]バイパスON直前の音場(V1〜V8)。解除時にここへ戻す
+# ★ 音場切替(CamillaDSP再起動・約4秒)の排他ロック。キー操作とGUI/API操作が同時に切替を起こさないようにする。
+#   RLock なので、ロックを持ったまま switch_dsp_venue()/toggle_dsp_bypass() を呼んでも自己デッドロックしない。
+_DSP_SWITCH_LOCK = threading.RLock()
 current_playing_track = None
 current_image_path = None
 
@@ -400,6 +403,9 @@ next_album_selection = []  # ★★★ 追加: 次に再生するアルバムの
 # ★★★ ギャップレス再生用の変数 ★★★
 gapless_mode_enabled = False  # ギャップレス再生モードのON/OFF
 gapless_current_index = 0  # ギャップレス再生中の現在の曲インデックス
+_TERM_BASELINE = None        # ふつうの(行入力)状態のターミナル設定。キー入力スレッドが重なっても、raw のまま取り残されないための保険
+_kb_thread_ref = None        # 直近の再生のキー入力スレッド(次の再生を始める前に、終了を確認する)
+_gapless_restart_index = None  # ギャップレス再生中のスキップ/戻る/再読込 → 続きをこの曲(インデックス)から再開する
 
 # ★★★ Sonia Intelligence グローバル変数 ★★★
 si_feedback_requested = False   # [z]キーでフィードバック入力を要求
@@ -1167,6 +1173,7 @@ def get_now_playing_control_html():
     display: flex; align-items: center; justify-content: center; gap: 10px;
   }
   .ctrl-btn:active { opacity: 0.7; transform: scale(0.97); }
+  .ctrl-btn:disabled { opacity: 0.35; transform: none; }
   #btn-next {
     background: #1a2a4a; color: #7eb8f7;
     border: 1px solid #2a4a7a;
@@ -1237,6 +1244,9 @@ def get_now_playing_control_html():
   <button class="ctrl-btn" id="btn-stop" onclick="sendCmd('stop')">
     <span style="font-size:1.4rem">⏹</span> 再生を終了
   </button>
+  <div id="recv-note" style="display:none; font-size:0.8rem; line-height:1.5; opacity:0.75; text-align:center; padding:2px 8px;">
+    AirPlay・DLNA の受信中は、曲の操作(次の曲・終了)を、送る側の機器(iPhone・Mac・BubbleUPnP など)で行います。
+  </div>
 </div>
 
 <div id="toast"></div>
@@ -1244,6 +1254,7 @@ def get_now_playing_control_html():
 <script>
   let lastImageUrl = '';
   let hasTrack = false;
+  let recvMode = false;      // AirPlay / DLNA の受信中(「次の曲へ」「再生を終了」は送る側の機器で行う)
 
   function update(data) {
     hasTrack = !!(data.title && data.title !== '');
@@ -1251,6 +1262,10 @@ def get_now_playing_control_html():
     document.getElementById('jacket').style.display = hasTrack ? 'block' : 'none';
     document.getElementById('info').style.display = hasTrack ? 'block' : 'none';
     document.getElementById('controls').style.display = 'flex';  /* 常時表示 */
+    recvMode = !!data.receiver;
+    document.getElementById('btn-next').disabled = recvMode;
+    document.getElementById('btn-stop').disabled = recvMode;
+    document.getElementById('recv-note').style.display = recvMode ? 'block' : 'none';
     const badge = document.getElementById('preset-badge');
     if (data.preset_label) {
       badge.style.display = 'flex';
@@ -1331,6 +1346,7 @@ def get_now_playing_control_html():
   });
 
   function sendCmd(action) {
+    if (recvMode) { showToast('📡  AirPlay・DLNAの受信中は、送る側の機器で操作してください'); return; }
     const btn = document.getElementById(action === 'next' ? 'btn-next' : 'btn-stop');
     btn.disabled = true;
     fetch('/cmd', {
@@ -1340,11 +1356,12 @@ def get_now_playing_control_html():
     })
     .then(r => r.json())
     .then(d => {
-      if (action === 'next') showToast('⏭  次の曲へスキップしました');
-      else                   showToast('⏹  再生を終了しました');
+      if (d && d.result === 'noop' && d.reason === 'receiver') showToast('📡  AirPlay・DLNAの受信中は、送る側の機器で操作してください');
+      else if (action === 'next') showToast('⏭  次の曲へスキップしました');
+      else                        showToast('⏹  再生を終了しました');
     })
     .catch(() => showToast('⚠️  送信できませんでした'))
-    .finally(() => { setTimeout(() => { btn.disabled = false; }, 1500); });
+    .finally(() => { setTimeout(() => { btn.disabled = recvMode; }, 1500); });
   }
 
   const evtSrc = new EventSource('/events');
@@ -1476,6 +1493,2096 @@ def _np_print_qr(url):
     except Exception:
         pass
 # ===== ★★★ end of simple access control ★★★ =====
+
+
+# ===== ★★★ GUI補助アプリ用 API（Now Playing サーバーに追加） ★★★ =====
+# ・GET  /api/state            … 現在の状態をJSONで返す
+# ・POST /cmd {"action":"dsp_venue","value":"0".."8"}  … 音場切替(0=バイパス)
+# ・POST /cmd {"action":"dsp_bypass"[,"value":true|false]} … バイパス切替/指定
+# ・POST /cmd {"action":"dac_list"} … DSPの出力先(出力カード)の候補一覧 options:[{key,device,name,type,current}] と、いまの出力先 output(読み取りだけ)
+# ・POST /cmd {"action":"dac_set","key":"2"} … 端末の [X]「DSP出力デバイスの再認識」相当。選んだカードでCamillaDSPを再起動する(約5秒。
+#       同じカードでも掴み直す。起動できなければ元に戻す)。result: ok / failed(error: write_failed|restored|dsp_down) / busy / error
+# ・POST /cmd {"action":"field_set","scene":"v"|null,"level":1..3,"flutter":bool,"loud":bool,"si_off":bool}
+#       … 音場プリセット([e])を「状態として」指定(省略した項目は今のまま。キー連打の循環ではない)
+# ・POST /cmd {"action":"field_reset"} … 音場プリセットを既定に戻す([e]→[r]相当)
+# ・POST /cmd {"action":"filter_preset","preset":"jazz"[,"remember":true]} … フィルター([c]相当)。ローカル再生中のみ。
+#       曲を頭から再生し直す。remember=true で「このアルバムに記憶」(固定プリセット以外は、記憶しないと元に戻る)
+#       AirPlay受信中も可(接続を保ったまま再起動。記憶は対象外)
+# ・POST /cmd {"action":"field_memory","op":"save_track"|"save_album"|"forget_track"|"forget_album"}
+#       … 音場プリセット([e])の曲/アルバムへの記憶と消去([e]→[m]の1〜4相当。qji_field_ctl.py の memory_op を使う)
+# ・POST /cmd {"action":"airplay_preset","op":"save"|"recall"|"delete","name":"jazz"[,"overwrite":true]}
+#       … AirPlay音場メモリー([m])の名前付き保存/呼び出し/削除。AirPlay受信中のみ。呼び出すと接続を保ったまま再起動する
+# ・POST /cmd {"action":"profile_preview"} … [s]保存の内容(フィルター・ゲイン等)と推奨の保存単位を返す(何も保存しない)
+# ・POST /cmd {"action":"profile_save","unit":"track"|"album"} … [s]キー相当: 音源プロファイルを曲/アルバムに保存
+# ・POST /cmd {"action":"source","kind":"random_all"} … メイン画面の「0. すべての曲をランダム再生」を実行。
+#       メイン画面で待っていれば即実行。ローカル再生中なら、止めてメニューに戻ってから実行(result:ok, was_playing:true)。
+#       それ以外の画面(設定メニュー等)では result:busy / error:not_at_menu(AirPlay/DLNAの受信画面は、下の source 参照)
+# ・POST /cmd {"action":"source","kind":"airplay"|"dlna"} … メイン画面の [AP](AirPlayレシーバー)/[DL](UPnP/DLNAレシーバー)を実行。
+#       受信名は既定のまま(名前の入力・確認は自動で進む)。受信中は state.menu.receiver が 'airplay'/'dlna'(名前は receiver_name)。
+#       始められなかったとき(shairport-sync/gmediarender 未導入・ループバック無し等)は、メニューに戻り、
+#       理由が state.menu.receiver_error に60秒だけ出る。受信中に to_menu / 別の source を送ると、受信を止めてから実行する(最大15秒待つ)
+# ・POST /cmd {"action":"source","kind":"tempo"|"composer"|"performer"|"conductor"|"genre"|"mood"|"mood_group","value":...}
+#       … メイン画面の 1〜6(テンポ/作曲家/演奏者/指揮者/ジャンル/ムード)を、条件を指定して実行(第2段階)。
+#       tempo の value は 50〜200(BPM。±10の曲を探す)、mood_group の value は positive|negative|neutral、他は候補の名前。
+#       選曲はメイン画面と同じ get_tracks_by_*(上限200曲)。0曲なら result:error / error:no_tracks で、**いまの再生は止めない**。
+#       value が不正なら error:invalid_value。それ以外の挙動(止めてから実行・busy 等)は random_all と同じ
+# ・POST /cmd {"action":"source_options","kind":"tempo"|"composer"|"performer"|"conductor"|"genre"|"mood"[,"value":BPM]}
+#       … 「条件の候補」をDBから返す(読み取り専用。ターミナルには何も出さない。DBの更新時刻でキャッシュ)。
+#       composer/performer/conductor/genre/mood → options:[{value,count}](曲数の多い順。mood は groups:[{value,label,count}] も付く)
+#       tempo → min/max/tolerance/histogram:[{from,to,count}]。value(BPM)を付けると matches(±tolerance の曲数)も返す
+# ・POST /cmd {"action":"source","kind":"keyword","value":"文字"} … メイン画面の [7] キーワード検索(タイトル・アーティスト・作曲者・演奏者・指揮者・ジャンル・ムード・ファイル名・パスを検索、上限200曲)
+# ・POST /cmd {"action":"source","kind":"multi","value":{"tempo":{"value":120,"tolerance":10},"composer":"…","performer":"…","conductor":"…","genre":"…","mood":"…","keyword":"…"}}
+#       … メイン画面の [8] 複数条件(指定した条件すべてに合う曲。上限500曲)。条件が1つも無い/未知のキーは invalid_value
+# ・POST /cmd {"action":"source","kind":"favorites"[,"value":"タグ名"]} / {"kind":"favorite_track","value":"曲のパス"} … [K] お気に入り(ファイルが存在する曲だけ。value が空なら全曲)
+#       keyword/multi/favorites/favorite_track も 0曲なら error:no_tracks で、いまの再生は止めない。multi/favorites は current_playback_mode を変えない([8]・[K]と同じ)
+# ・POST /cmd {"action":"source_preview","kind":"keyword"|"multi","value":…} … 該当する曲数(count)・実際に再生される曲数(playable)・見本(samples)を返す(再生しない。keyword は reasons=マッチ箇所の内訳も)
+# ・POST /cmd {"action":"favorites_list"} … お気に入りの一覧 {count, playable, tags:[{value,count,playable}], items:[{path,title,artist,tags,note,exists}]}(読み取り専用)
+# ・POST /cmd {"action":"jacket_albums","scope":"all"|"recent"|"filter"[,"n":10][,"filters":{…}][,"refresh":true]} … ジャケット選曲([J]/[N])のアルバム一覧(読み取り専用)。
+#       scope=all: DB全体 / recent: 最近追加した n セット(1〜100) / filter: [8]と同じ条件(composer/performer/conductor/genre/mood/keyword/tempo)。
+#       時間がかかるので裏で集め、集計中は result:pending(elapsed つき)を返す → 同じ依頼をくり返すと result:ok と albums:[{id,folder,cover,name,sub,count,added}] が返る
+#       (cover=ジャケット画像のパス。GUIは同じPCにあるので直接読む。count=その条件でのアルバム内の曲数。上限1000アルバム。10分間・DB更新まで使い回す)
+# ・POST /cmd {"action":"jacket_tracks","folder":"…"} … アルバム(フォルダー)の曲一覧 {count, tracks:[{n,title,artist}]}(開始曲の選択用。読み取り専用)
+# ・POST /cmd {"action":"source","kind":"album","value":"フォルダー"[,"start":N]} … アルバムをフォルダーモードで再生([J]で選んだときと同じ。start=開始曲番号(1始まり))。
+#       value は DB にある/jacket_albums で返したフォルダーだけ(それ以外は invalid_value)。ターミナルの [J]/[N] のジャケット待ち画面でも受け付ける(待ち画面を抜けてから再生)
+# ・POST /cmd {"action":"folder_mode"} … 再生中の曲のフォルダーを再生する。フォルダーが終わったら、元のプレイリストの「中断した曲の頭」から続ける(ターミナルの [f] と同じ)。
+#       再生中でなければ busy(not_playing)、すでにフォルダー再生中なら noop(already_folder)
+# ・POST /cmd {"action":"queue_add","items":[{"folder":"…"[,"start":N][,"name":"表示名"]},…]} … アルバムの予約。メニュー待ちなら再生せず予約に入れるだけ(waiting:true。queue_play_now で先頭から始める)、
+#       GUIから始めたアルバム再生中なら末尾に追加(自然に終わったら順に再生)。それ以外の再生中は追加だけして manual:true(queue_play_now で始める)。
+#       端末の [J]/[N] 画面では queue_unavailable。queue_remove{index} / queue_move{index,to} / queue_clear / queue_play_now。予約は state.menu.queue、自動で進むかは queue_run
+#       q・GUIの停止・メニューに戻る・別の音源を始める、のどれでも予約は消える(自然に終わったときだけ次へ進む)
+# ・POST /cmd {"action":"to_menu"} … 再生を止めてメイン画面に戻る(ローカル再生のみ。メニュー待ちなら noop。戻れなければ timeout)
+#       ターミナルの [J]/[N] のジャケット待ち画面(アルバム再生が終わって次の選択を待つ・ブラウザの選択を待つ)にいるときも、その画面を抜けてメインに戻る
+# ・GET /api/state の menu: {at_menu, local_session, pending, pending_value, sources[{kind,label,param}]} … メイン画面で待っているか/ローカル再生中か
+# ・ラジオ(第3段階): POST /cmd {"action":"radio_stations"} … 局の一覧(読み取り専用)。stations[{url,name,description,country,user,has_preset}]・radio(いま再生中の局)・user_max
+#       {"action":"source","kind":"radio","value":"<局のURL>"} … 局を再生(メニュー待ち/ローカル再生中なら止めてから。ラジオ再生中なら局を切替。同じ局なら noop)
+#       {"action":"radio_add","name","url"[,"description","country"]} … 自分の局を追加(~/.qji/radio_stations.json に保存。http/httpsのみ。ok/exists/error invalid_value・limit)
+#       {"action":"radio_remove","url"} … 自分で追加した局を削除(標準の局は error:builtin)
+#       ラジオ再生中は filter_preset も使える(state.filter.mode='radio'。ストリームを接続し直して反映。remember は対象外)
+#       ラジオ再生中は stop / to_menu / 別の source で止まる(従来は端末の [q] だけだった)。next は noop(ラジオに次の曲は無い)
+#       GET /api/state の radio: {active, name, url, country, description}、menu.radio_active
+# 既存の next / stop / set_volume もそのまま使える。認証は既存の合言葉(Cookie: qji_np=...)。
+# GUI アプリは ~/.qji/gui.json（権限600）からポートと合言葉を読む。
+QJIDSP_VERSION = '2.0.0'   # QjiDSP の製品バージョン(リポジトリの VERSION ファイルと同じ値)
+GUI_API_VERSION = 2
+_GUI_INFO_DIR = os.path.expanduser('~/.qji')
+_GUI_INFO_PATH = os.path.join(_GUI_INFO_DIR, 'gui.json')
+_gui_info_atexit_registered = False
+
+
+def _dsp_switch_busy():
+    """音場切替の最中なら True（状態取得用。ロックを一瞬だけ試す）"""
+    if _DSP_SWITCH_LOCK.acquire(blocking=False):
+        _DSP_SWITCH_LOCK.release()
+        return False
+    return True
+
+
+def _gui_jacket_version():
+    """いま表示中のジャケット画像の「版」。ファイルの更新時刻とサイズを含むので、
+    同じファイル名のまま上書きされた場合(フォルダー再生の曲間など)でも変化を検知できる。"""
+    with info_display_lock:
+        _p = current_image_path
+    if not _p:
+        return None
+    try:
+        _st = os.stat(_p)
+        return f'{_p}|{_st.st_mtime_ns}|{_st.st_size}'
+    except OSError:
+        return None
+
+
+def _gui_api_state():
+    with info_display_lock:
+        info = current_track_info.copy()
+    venue = current_dsp_venue
+    return {
+        'api_version': GUI_API_VERSION,
+        'version': QJIDSP_VERSION,
+        'pid': os.getpid(),
+        'dsp_active': bool(dsp_mode_active),
+        'venue': venue,
+        'venue_label': DSP_VENUE_LABELS.get(venue, '') if venue else '',
+        'bypass': venue == '0',
+        'switching': _dsp_switch_busy(),
+        'output': _gui_output_state(),   # DSPの出力先(出力カード)。GUIの「出力カードの再設定」で表示
+        'venues': dict(DSP_VENUE_LABELS),
+        'gain_db': get_live_gain_db(),
+        'live_gain_enabled': bool(is_live_gain_enabled()),
+        'output_volume_db': CURRENT_VOLUME,
+        'field': _gui_field_state(),
+        'gapless': bool((_gui_qobuz_info() if _gui_qobuz_mod() else {}).get('gapless', gapless_mode_enabled)),   # ギャップレス再生(Qobuz中は Qobuz 側の設定)
+        'jacket_ver': _gui_jacket_version(),
+        'filter': _gui_filter_state(),
+        'airplay': _gui_airplay_state(),
+        'radio': _gui_radio_state(),
+        'qobuz': _gui_qobuz_info(),
+        'menu': _gui_menu_state(),
+        'preset': current_filter_preset,
+        'preset_label': FILTER_PRESET_LABELS.get(current_filter_preset, current_filter_preset),
+        'track': {
+            'title': info.get('title', ''),
+            'composer': info.get('composer', ''),
+            'performer': info.get('performer', ''),
+            'conductor': info.get('conductor', ''),
+            'album': info.get('album', ''),
+            'mode': info.get('mode', ''),
+            'track_num': info.get('track_num', 0),
+            'total_tracks': info.get('total_tracks', 0),
+        },
+    }
+
+
+def _gui_redraw_cover_badge():
+    """音場切替後に、ジャケット画面(feh)のバッジだけを再描画する（曲の頭出しはしない）。
+    キー操作側([1]〜[8])と同じ処理。失敗しても再生には影響しない。"""
+    try:
+        _qm = _gui_qobuz_mod()
+        if _qm is not None:         # Qobuz中: Qobuzのジャケット画面を描き直す(ローカル曲の画像を出さない)
+            _qm.gui_redraw_cover()
+            return
+        _trk = current_playing_track.get('path') if current_playing_track else None
+        if not _trk:
+            return
+        _img = find_cover_image_safe(_trk)
+        if not _img:
+            return
+        with info_display_lock:
+            _info_copy = current_track_info.copy()
+        _feh = current_processes.get('feh')
+        if _feh and _feh.poll() is None:
+            try:
+                _feh.terminate()
+                _feh.wait(timeout=1)
+            except Exception:
+                pass
+        current_processes['feh'] = show_cover_image_with_info(_img, _info_copy)
+    except Exception as _e:
+        terminal_print(f"⚠️ ジャケットバッジの更新に失敗しました: {_e}")
+
+
+def _gui_api_dsp_command(data):
+    """POST /cmd の dsp_venue / dsp_bypass を処理する。戻り値は応答JSON用のdict。
+    result: ok / noop(すでにその状態) / failed / busy(切替中) / error"""
+    def _cur():
+        return {'venue': current_dsp_venue,
+                'venue_label': DSP_VENUE_LABELS.get(current_dsp_venue, '') if current_dsp_venue else '',
+                'bypass': current_dsp_venue == '0'}
+    action = data.get('action', '')
+    if not dsp_mode_active:
+        return dict(_cur(), result='error', error='dsp_not_active')
+    if action == 'dsp_venue':
+        _v = str(data.get('value', '')).strip()
+        if _v not in DSP_VENUE_LABELS:
+            return dict(_cur(), result='error', error='invalid_value')
+    else:
+        _want = data.get('value', None)
+        if _want is not None and not isinstance(_want, bool):
+            return dict(_cur(), result='error', error='invalid_value')
+    if not _DSP_SWITCH_LOCK.acquire(blocking=False):
+        return dict(_cur(), result='busy')
+    try:
+        if action == 'dsp_venue':
+            if current_dsp_venue == _v:
+                return dict(_cur(), result='noop')
+            _ok = toggle_dsp_bypass() if _v == '0' else switch_dsp_venue(_v)
+        else:
+            if _want is not None and _want == (current_dsp_venue == '0'):
+                return dict(_cur(), result='noop')
+            _ok = toggle_dsp_bypass()
+        if _ok:
+            _gui_redraw_cover_badge()
+        return dict(_cur(), result='ok' if _ok else 'failed')
+    except Exception as _e:
+        terminal_print(f"⚠️ GUI操作による音場切替でエラー: {_e}")
+        return dict(_cur(), result='failed')
+    finally:
+        _DSP_SWITCH_LOCK.release()
+
+
+_FIELD_API_LOCK = threading.Lock()   # GUI(API)側の「読む→変える→書く」を1つずつにする
+
+
+def _gui_field_available():
+    return (_qjifield is not None and hasattr(_qjifield, 'snapshot')
+            and hasattr(_qjifield, 'apply_snapshot'))
+
+
+def _gui_field_state():
+    """音場プリセット([e])の現在の状態。qji_field_ctl.py が無い場合は {'available': False}"""
+    if not _gui_field_available():
+        return {'available': False}
+    try:
+        snap = _qjifield.snapshot()
+        src = getattr(_qjifield, '_state', {}).get('source')
+        return {
+            'available': True,
+            'wobble_link': bool(_qjifield.WOBBLE_LINK),
+            'wobble_effective': bool(dsp_mode_active and str(current_dsp_venue) in ('7', '8')),
+            'scene': snap.get('scene'),
+            'level': snap.get('level'),
+            'flutter': bool(snap.get('flutter')),
+            'loud': bool(snap.get('loud')),
+            'si_off': bool(snap.get('si_off')),
+            'label': _qjifield.current_label(),
+            'memory': (_qjifield.memory_status() if hasattr(_qjifield, 'memory_status') else None),
+            'source': src,
+            'source_label': getattr(_qjifield, 'SOURCE_LABELS', {}).get(src, ''),
+            'level_names': list(_qjifield.LEVEL_NAMES),
+            'scenes': [{'key': k, 'label': v.get('label', k),
+                        'levels': len(v.get('levels', _qjifield.LEVELS))}
+                       for k, v in _qjifield.SCENES.items()],
+        }
+    except Exception:
+        return {'available': False}
+
+
+def _gui_api_field_command(data):
+    """POST /cmd の field_set / field_reset を処理する。
+    result: ok / noop(すでにその状態) / error。
+    eq_pending=True のときは、楽器・声楽のEQ分が「次の曲」か再読込から効く(wet・揺らぎ・音量連動はすぐ効く)。"""
+    action = data.get('action', '')
+    if not _gui_field_available():
+        return {'result': 'error', 'error': 'field_unavailable'}
+
+    def _err(code):
+        return {'result': 'error', 'error': code, 'field': _gui_field_state()}
+
+    scenes = _qjifield.SCENES
+    link = bool(_qjifield.WOBBLE_LINK)
+
+    def _eq_sig(r):
+        sc = scenes.get(r.get('scene'))
+        return (r.get('scene'), r.get('level')) if sc and sc.get('eq') else None
+
+    with _FIELD_API_LOCK:
+        try:
+            before = _qjifield.snapshot()
+            if action == 'field_reset':
+                new = {'scene': None, 'level': 1, 'flutter': _qjifield.DEFAULT_FLUTTER,
+                       'loud': _qjifield.DEFAULT_LOUD, 'si_off': False}
+            else:
+                new = dict(before)
+                if 'scene' in data:
+                    sc = data['scene']
+                    if sc in (None, ''):
+                        new['scene'], new['level'] = None, 1
+                    elif isinstance(sc, str) and sc in scenes:
+                        if not link and sc in ('w', 'n'):
+                            return _err('not_supported')
+                        new['scene'], new['level'] = sc, 1
+                    else:
+                        return _err('invalid_scene')
+                if 'level' in data:
+                    lv = data['level']
+                    if isinstance(lv, bool) or not isinstance(lv, int) or new['scene'] is None:
+                        return _err('invalid_level')
+                    if not 1 <= lv <= len(scenes[new['scene']].get('levels', _qjifield.LEVELS)):
+                        return _err('invalid_level')
+                    new['level'] = lv
+                for k in ('flutter', 'loud', 'si_off'):
+                    if k in data:
+                        if not isinstance(data[k], bool):
+                            return _err('invalid_value')
+                        if k in ('flutter', 'loud') and not link:
+                            return _err('not_supported')
+                        new[k] = data[k]
+            if all(new.get(k) == before.get(k) for k in ('scene', 'level', 'flutter', 'loud', 'si_off')):
+                return {'result': 'noop', 'eq_pending': False, 'field': _gui_field_state()}
+            _qjifield.apply_snapshot(new, source='manual')
+            after = _qjifield.snapshot()
+            eq_pending = (_eq_sig(before) != _eq_sig(after)
+                          or bool(before.get('si_off')) != bool(after.get('si_off')))
+            terminal_print(f"\n   🎛 [GUI] 音場プリセット: {_qjifield.current_label()}")
+            return {'result': 'ok', 'eq_pending': eq_pending, 'field': _gui_field_state()}
+        except Exception as _e:
+            terminal_print(f"⚠️ GUI操作による音場プリセット変更でエラー: {_e}")
+            return _err('failed')
+
+
+# ---- フィルター([c]キー相当) ----
+# [c]のメニュー(_do_filter_select)と同じ10種。ラジオ/AirPlay/DLNAは別のキー処理なので、今回はローカル再生のみ対応。
+_GUI_FILTER_KEYS = ['musikverein', 'piano', 'chamber', 'vocal', 'jazz', 'calm', 'deep',
+                    'spatial', 'vinyl_emotion', 'radio']
+_GUI_LOCAL_MODES = ('tempo', 'composer', 'performer', 'conductor', 'genre', 'mood', 'folder', 'keyword')
+_FILTER_API_LOCK = threading.Lock()
+
+
+def _gui_local_playing():
+    """ローカル再生中(曲情報があり、再生モードがローカル系)かどうか。再生が止まると曲情報は空になる。"""
+    with info_display_lock:
+        _fp = current_track_info.get('file_path')
+        _md = current_track_info.get('mode')
+    return bool(_fp) and _md in _GUI_LOCAL_MODES and not stop_playback
+
+
+def _gui_filter_mode():
+    """フィルター変更の方式: 'airplay'(接続を保って再起動) / 'radio'(ストリームを接続し直す) / 'local'(曲を頭から再生し直す) / None(変更不可)"""
+    if _gui_qobuz_mod() is not None:
+        return 'qobuz'      # Qobuz([c]と同じ): Qobuz側のフィルター設定を書き換え、再生中なら曲を頭から再生し直す
+    if _airplay_active:
+        return 'airplay'
+    if _gui_radio_active:
+        return 'radio'      # ラジオ([c]と同じ): フィルターを書き換え、ストリームを接続し直して反映する
+    return 'local' if _gui_local_playing() else None
+
+
+def _gui_filter_can_change():
+    _m = _gui_filter_mode()
+    if _m == 'qobuz':       # 曲を再生している間だけ(止まっている間は、アルバムごとの自動判定が選び直すため)
+        return bool(_gui_qobuz_info().get('playing'))
+    return _m is not None
+
+
+def _gui_filter_state():
+    _cur = current_filter_preset
+    if _gui_filter_mode() == 'qobuz':       # Qobuz中の実際のフィルターは、Qobuz側の設定(アルバムの自動判定で変わる)
+        _cur = _gui_qobuz_info().get('filter_preset') or current_filter_preset
+    return {
+        'preset': _cur,
+        'label': FILTER_PRESET_LABELS.get(_cur, _cur),
+        'presets': [{'key': k, 'label': FILTER_PRESET_LABELS.get(k, k)} for k in _GUI_FILTER_KEYS],
+        'sticky': list(_STICKY_FILTER_PRESETS),   # 自動判定(SI/ジャンル)に上書きされない固定プリセット
+        'can_change': _gui_filter_can_change(),
+        'mode': _gui_filter_mode(),
+    }
+
+
+def _gui_remember_filter_for_album(new_preset):
+    """[c]の「このアルバムに記憶させますか？(y)」と同じ処理(GUI用)。
+    music_mood_db.json の同アルバム/同フォルダーの曲に filter_preset を書き、メモリ上の曲リストも揃える。
+    ※ _do_filter_select 内の処理と同じ内容(既存コードには手を入れず、GUI用に独立して持っている)。
+    戻り値: (記録した曲数, エラーコード or None)"""
+    with info_display_lock:
+        _ti = current_track_info.copy()
+    album = _ti.get('album', '')
+    folder = os.path.dirname(_ti.get('file_path', ''))
+    if not (album or folder):
+        return 0, 'no_album'
+    if not os.path.exists(DATABASE_FILE):
+        return 0, 'no_db'
+    try:
+        with open(DATABASE_FILE, 'r', encoding='utf-8') as f:
+            db = json.load(f)
+        if not isinstance(db, list):
+            return 0, 'bad_db'
+        folder_norm = os.path.normpath(folder) if folder else ''
+
+        def _match(t):
+            return ((album and t.get('album', '') == album)
+                    or (folder_norm and os.path.normpath(os.path.dirname(t.get('path', ''))) == folder_norm))
+
+        def _apply(t):
+            t['filter_preset'] = new_preset
+            ap = t.get('audio_profile')
+            if isinstance(ap, dict) and 'filter_preset' in ap:   # [s]保存済みの個別プロファイルも揃える
+                ap['filter_preset'] = new_preset
+
+        updated = 0
+        for t in db:
+            if _match(t):
+                _apply(t)
+                updated += 1
+        if updated == 0:
+            return 0, 'not_found'
+        _tmp = DATABASE_FILE + '.tmp'
+        with open(_tmp, 'w', encoding='utf-8') as f:
+            json.dump(db, f, ensure_ascii=False, indent=2)
+        os.replace(_tmp, DATABASE_FILE)   # 書き込み途中の状態を残さない
+        for lst in (current_playlist, current_folder_tracks):   # 再生し直し時に SI が上書きしないよう、メモリ側も揃える
+            for t in lst:
+                if _match(t):
+                    _apply(t)
+        return updated, None
+    except Exception as _e:
+        return 0, f'db_error: {_e}'
+
+
+def _gui_api_filter_command(data):
+    """POST /cmd の filter_preset を処理する。[c]と同じく、変更後に曲を頭から再生し直して反映する。
+    "remember": true で「このアルバムに記憶」も行う。固定プリセット(calm/deep/spatial/vinyl_emotion/radio)以外は、
+    記憶しないと再生し直し時にSI/ジャンルの自動判定で元に戻る(Qjiの仕様)。
+    result: ok / noop / error(invalid_preset, not_local_playback)"""
+    global current_filter_preset, replay_requested, _gui_airplay_restart, _gui_radio_restart
+    key = data.get('preset')
+    remember = data.get('remember', False)
+    if not isinstance(key, str) or key not in _GUI_FILTER_KEYS or not isinstance(remember, bool):
+        return {'result': 'error', 'error': 'invalid_preset', 'filter': _gui_filter_state()}
+    if not _gui_filter_can_change():
+        return {'result': 'error', 'error': 'not_local_playback', 'filter': _gui_filter_state()}
+    if _gui_filter_mode() == 'qobuz':
+        # Qobuz([c]と同じ): 手動選択にして(自動検出をロック)、再生中なら今の曲を頭から再生し直す。
+        # Qobuzの曲は実ファイルを持たないので、アルバムへの記憶(remember)は対象外(保存は端末の [s]・[e]→[m])。
+        _qm = _gui_qobuz_mod()
+        with _FILTER_API_LOCK:
+            _r = _qm.gui_set_filter(key) if _qm is not None else 'inactive'
+        if _r == 'noop':
+            return {'result': 'noop', 'mode': 'qobuz', 'filter': _gui_filter_state()}
+        if _r != 'ok':
+            return {'result': 'error', 'error': 'not_local_playback', 'filter': _gui_filter_state()}
+        terminal_print(f"\n   🎛 [GUI] フィルター変更: {FILTER_PRESET_LABELS.get(key, key)}"
+                       "（Qobuz: 曲を頭から再生し直します）")
+        return {'result': 'ok', 'mode': 'qobuz', 'replayed': True, 'filter': _gui_filter_state()}
+    if _gui_filter_mode() == 'airplay':
+        # AirPlay([c]と同じ): フィルターを書き換え、AirPlay接続を保ったままストリームを再起動する。
+        # AirPlayは曲を持たないので、アルバムへの記憶(remember)は対象外。
+        with _FILTER_API_LOCK:
+            if key == current_filter_preset:
+                return {'result': 'noop', 'mode': 'airplay', 'filter': _gui_filter_state()}
+            current_filter_preset = key
+            _gui_airplay_restart = True   # AirPlayループが再起動する([m]の呼び出し・[c]と同じ経路)
+        terminal_print(f"\n   🎛 [GUI] フィルター変更: {FILTER_PRESET_LABELS.get(key, key)}"
+                       "（AirPlay接続を保ったまま再起動します）")
+        return {'result': 'ok', 'mode': 'airplay', 'replayed': False, 'restarted': True,
+                'filter': _gui_filter_state()}
+    if _gui_filter_mode() == 'radio':
+        # ラジオ([c]と同じ): フィルターを書き換え、ストリームを接続し直して反映する(事前バッファ等で十数秒かかる)。
+        # ラジオは曲(アルバム)を持たないので、アルバムへの記憶(remember)は対象外。局ごとの保存は端末の [s]。
+        with _FILTER_API_LOCK:
+            if key == current_filter_preset:
+                return {'result': 'noop', 'mode': 'radio', 'filter': _gui_filter_state()}
+            current_filter_preset = key
+            _gui_radio_restart = True   # ラジオ本体のループが、接続し直す
+        terminal_print(f"\n   🎛 [GUI] フィルター変更: {FILTER_PRESET_LABELS.get(key, key)}"
+                       "（ラジオを接続し直します）")
+        return {'result': 'ok', 'mode': 'radio', 'replayed': False, 'restarted': True,
+                'filter': _gui_filter_state()}
+    with _FILTER_API_LOCK:
+        if key == current_filter_preset and not remember:
+            return {'result': 'noop', 'filter': _gui_filter_state()}
+        r = {'result': 'ok', 'mode': 'local'}
+        if remember:   # 先に記憶(メモリ上の曲リストも更新)してから再生し直す
+            n, err = _gui_remember_filter_for_album(key)
+            r['remembered'] = n
+            if err:
+                r['remember_error'] = err
+        changed = key != current_filter_preset
+        if changed:
+            current_filter_preset = key
+            replay_requested = True   # [c]と同じ: 現在の曲を頭から再生し直してフィルターを反映
+        r['replayed'] = changed
+    if changed:
+        terminal_print(f"\n   🎛 [GUI] フィルター変更: {FILTER_PRESET_LABELS.get(key, key)}"
+                       + (f"（このアルバムに記憶: {r.get('remembered', 0)}曲）" if remember and not r.get('remember_error') else '')
+                       + "（曲を頭から再生し直します）")
+    elif remember:
+        terminal_print(f"\n   🎛 [GUI] フィルターをこのアルバムに記憶: {FILTER_PRESET_LABELS.get(key, key)}（{r.get('remembered', 0)}曲）")
+    r['filter'] = _gui_filter_state()
+    return r
+
+
+def _gui_api_field_memory_command(data):
+    """POST /cmd の field_memory を処理する。[e]→[m]の1〜4と同じ処理(qji_field_ctl.memory_op)を呼ぶ。
+    result: ok(保存/消去できた) / noop(消す記憶が無かった) / error"""
+    op = data.get('op')
+    if not _gui_field_available() or not hasattr(_qjifield, 'memory_op'):
+        return {'result': 'error', 'error': 'field_memory_unavailable'}   # qji_field_ctl.py が古い/無い
+    if op not in ('save_track', 'save_album', 'forget_track', 'forget_album'):
+        return {'result': 'error', 'error': 'invalid_op', 'field': _gui_field_state()}
+    msgs = []
+    with _FIELD_API_LOCK:
+        try:
+            res = _qjifield.memory_op(op, say=msgs.append, mark_saved=False)
+        except Exception as _e:
+            terminal_print(f"⚠️ GUI操作による音場プリセットの記憶でエラー: {_e}")
+            return {'result': 'error', 'error': 'failed', 'field': _gui_field_state()}
+    for m in msgs:
+        terminal_print(f"\n   [GUI] {m.strip()}")
+    out = {'saved': 'ok', 'forgotten': 'ok', 'none': 'noop'}.get(res, 'error')
+    r = {'result': out, 'detail': res, 'message': ' '.join(m.strip() for m in msgs), 'field': _gui_field_state()}
+    if out == 'error':
+        r['error'] = {'no_track': 'not_local_playback', 'failed': 'failed', 'invalid': 'invalid_op'}.get(res, 'failed')
+    return r
+
+
+_PROFILE_API_LOCK = threading.Lock()
+
+
+def _gui_api_profile_command(data):
+    """POST /cmd の profile_preview / profile_save を処理する。[s]キー(_do_save_profile)と同じ関数を使い、
+    端末の対話(保存単位の入力・画面表示)の部分だけをAPIの引数に置き換えたもの。
+    result: ok / error(not_local_playback, no_file_path, invalid_unit, not_found, failed)"""
+    global current_gain_preset, _gain_preset_auto_linked_jazz
+    action = data.get('action')
+    if not _gui_local_playing():
+        return {'result': 'error', 'error': 'not_local_playback'}
+    with info_display_lock:
+        _ti = current_track_info.copy()
+    title, album, genre = _ti.get('title', '---'), _ti.get('album', ''), _ti.get('genre', '')
+    file_path = _ti.get('file_path', '')
+    folder = os.path.dirname(file_path)
+    if not file_path:
+        return {'result': 'error', 'error': 'no_file_path'}
+    # [s]と同じ前処理: jazz自動昇格ゲインの取り残しを、保存の直前に解消する
+    _stale_jazz = (_gain_preset_auto_linked_jazz and current_filter_preset != 'jazz'
+                   and current_gain_preset == 'jazz_pop')
+    if action == 'profile_preview':
+        prof = _collect_audio_profile()
+        if _stale_jazz:
+            prof['gain_preset'] = 'classical'   # 表示だけ補正(保存するときに実際に直る)
+        gp = {'classical': 'クラシック (0 dB)', 'general': '汎用 (-1.5 dB)', 'jazz_pop': 'ポップス (-3.5 dB)',
+              'loud': 'ラウド (-5 dB)'}.get(prof['gain_preset'], prof['gain_preset'])
+        lines = [f"フィルター: {FILTER_PRESET_LABELS.get(prof['filter_preset'], prof['filter_preset'])}",
+                 f"入力ゲイン: {gp}",
+                 f"出力ゲイン: {CURRENT_VOLUME:+d} dB",
+                 f"楽友協会効果: {'ON' if prof['musikverein_room_effects'] else 'OFF'}",
+                 f"Air Layer: {'ON' if prof['air_particle_layer'] else 'OFF'}",
+                 f"エコーモード: {prof['echo_mode']}",
+                 f"耳鳴り低減: {'ON' if prof['tinnitus_reduction_mode'] else 'OFF'}"]
+        sp = prof.get('si_params') or {}
+        if sp.get('acoustic_space'):
+            lines.append(f"音響空間: {sp['acoustic_space']}")
+        if sp.get('eq'):
+            lines.append('EQデルタ: ' + ', '.join(f'{k} {v:+.1f}' for k, v in sp['eq'].items() if abs(v) >= 0.1))
+        return {'result': 'ok', 'title': title, 'album': album, 'lines': lines,
+                'suggested': _suggest_save_granularity(title, genre, album)}
+    unit = data.get('unit')
+    if unit not in ('track', 'album'):
+        return {'result': 'error', 'error': 'invalid_unit'}
+    with _PROFILE_API_LOCK:
+        try:
+            if _stale_jazz:
+                current_gain_preset = 'classical'
+                _gain_preset_auto_linked_jazz = False
+            profile = _collect_audio_profile()
+            if unit == 'track':
+                ok = _save_audio_profile_to_track(file_path, profile)
+                if ok:
+                    _sync_profile_to_memory(profile, file_path=file_path)
+                n = 1 if ok else 0
+                tgt = title
+            else:
+                n = _save_audio_profile_to_db(album, folder, profile)
+                if n > 0:
+                    _sync_profile_to_memory(profile, album=album, folder=folder)
+                tgt = album or os.path.basename(folder) or '不明'
+        except Exception as _e:
+            terminal_print(f"⚠️ GUI操作による音源プロファイル保存でエラー: {_e}")
+            return {'result': 'error', 'error': 'failed'}
+    if n <= 0:
+        return {'result': 'error', 'error': 'not_found' if unit == 'album' else 'failed'}
+    terminal_print(f"\n   💾 [GUI] 「{tgt[:40]}」{'の ' + str(n) + ' 曲' if unit == 'album' else ''}にプロファイルを保存しました"
+                   "（次回の再生時から自動的に適用されます）")
+    return {'result': 'ok', 'saved': n, 'unit': unit, 'target': tgt}
+
+
+_APF_API_LOCK = threading.Lock()
+_gui_apf_cache = (None, {})   # (ファイルの更新時刻, 内容): 状態取得のたびにファイルを読み直さないため
+
+
+def _gui_apf_load_cached():
+    global _gui_apf_cache
+    try:
+        mt = os.stat(_AIRPLAY_FIELDS_PATH).st_mtime_ns
+    except OSError:
+        mt = None
+    if mt is not None and _gui_apf_cache[0] == mt:
+        return _gui_apf_cache[1]
+    data = _apf_load()
+    _gui_apf_cache = (mt, data)
+    return data
+
+
+def _gui_airplay_state():
+    """AirPlay音場メモリー([m])の状態。presets は保存順。current はいまの設定の要約(AirPlay受信中のみ)。"""
+    try:
+        presets = _gui_apf_load_cached()
+        cur = ''
+        if _airplay_active:
+            cur = _apf_summary(_apf_capture(_si_instance if SI_AVAILABLE else None))
+        return {'active': bool(_airplay_active), 'current': cur, 'name_max': _APF_NAME_MAX,
+                'presets': [{'name': n, 'summary': _apf_summary(r), 'saved': r.get('saved', '')}
+                            for n, r in presets.items()]}
+    except Exception:
+        return {'active': bool(_airplay_active), 'current': '', 'name_max': _APF_NAME_MAX, 'presets': []}
+
+
+def _gui_api_airplay_command(data):
+    """POST /cmd の airplay_preset を処理する。[m]の保存/呼び出し/削除と同じ関数(_apf_*)を使う。
+    result: ok / exists(同名があり overwrite 未指定) / busy / error(not_airplay, invalid_op, invalid_name, not_found, save_failed)"""
+    global _gui_airplay_restart
+    op = data.get('op')
+    if op not in ('save', 'recall', 'delete'):
+        return {'result': 'error', 'error': 'invalid_op'}
+    if not _airplay_active:
+        return {'result': 'error', 'error': 'not_airplay'}
+    raw = data.get('name')
+    name = ''.join(ch for ch in raw if ch.isprintable()).strip()[:_APF_NAME_MAX] if isinstance(raw, str) else ''
+    if not name:
+        return {'result': 'error', 'error': 'invalid_name'}
+    si = _si_instance if SI_AVAILABLE else None
+    with _APF_API_LOCK:
+        presets = _apf_load()
+        if op == 'save':
+            if name in presets and data.get('overwrite') is not True:
+                return {'result': 'exists', 'name': name, 'airplay': _gui_airplay_state()}
+            presets[name] = _apf_capture(si)
+            if not _apf_save(presets):
+                return {'result': 'error', 'error': 'save_failed'}
+            terminal_print(f"\n   💾 [GUI] AirPlay音場メモリー「{name}」に保存しました: {_apf_summary(presets[name])}")
+            return {'result': 'ok', 'op': op, 'name': name, 'summary': _apf_summary(presets[name]),
+                    'airplay': _gui_airplay_state()}
+        if name not in presets:
+            return {'result': 'error', 'error': 'not_found', 'airplay': _gui_airplay_state()}
+        if op == 'delete':
+            presets.pop(name, None)
+            if not _apf_save(presets):
+                return {'result': 'error', 'error': 'save_failed'}
+            terminal_print(f"\n   🗑 [GUI] AirPlay音場メモリー「{name}」を削除しました")
+            return {'result': 'ok', 'op': op, 'name': name, 'airplay': _gui_airplay_state()}
+        # recall: DSP音場の切替(約4秒)を含むことがあるため、他の切替と排他にする
+        if not _DSP_SWITCH_LOCK.acquire(blocking=False):
+            return {'result': 'busy'}
+        try:
+            _apf_apply(presets[name], si)
+        finally:
+            _DSP_SWITCH_LOCK.release()
+        _gui_airplay_restart = True   # AirPlayループが[m]の呼び出し後と同じ再起動を行う
+        terminal_print(f"\n   ✅ [GUI] AirPlay音場メモリー「{name}」を呼び出しました: {_apf_summary(presets[name])}")
+        return {'result': 'ok', 'op': op, 'name': name, 'summary': _apf_summary(presets[name]),
+                'airplay': _gui_airplay_state()}
+
+
+def _gui_api_write_info():
+    """~/.qji/gui.json（権限600）にポートと合言葉を書き出す。GUI補助アプリはこれを読んで接続する。"""
+    global _gui_info_atexit_registered
+    try:
+        os.makedirs(_GUI_INFO_DIR, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(_GUI_INFO_DIR, 0o700)
+        except Exception:
+            pass
+        _data = {
+            'api_version': GUI_API_VERSION,
+        'version': QJIDSP_VERSION,
+            'pid': os.getpid(),
+            'host': '127.0.0.1',
+            'port': NOW_PLAYING_PORT,
+            'token': _NP_SEC.get('token'),
+            'pin': _NP_SEC.get('pin'),
+            'cookie_name': 'qji_np',
+            'require_token': bool(NOW_PLAYING_REQUIRE_TOKEN),
+            'started': int(time.time()),
+        }
+        _tmp = _GUI_INFO_PATH + '.tmp'
+        _fd = os.open(_tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(_fd, 0o600)
+        except Exception:
+            pass
+        with os.fdopen(_fd, 'w', encoding='utf-8') as _f:
+            json.dump(_data, _f, ensure_ascii=False)
+        os.replace(_tmp, _GUI_INFO_PATH)
+        if not _gui_info_atexit_registered:
+            atexit.register(_gui_api_remove_info)
+            _gui_info_atexit_registered = True
+    except Exception as _e:
+        print(f"⚠️ GUI用の接続情報({_GUI_INFO_PATH})を書き出せませんでした: {_e}")
+
+
+def _gui_api_remove_info():
+    """自分(このプロセス)が書いた接続情報だけを削除する"""
+    try:
+        with open(_GUI_INFO_PATH, 'r', encoding='utf-8') as _f:
+            _d = json.load(_f)
+        if _d.get('pid') == os.getpid():
+            os.remove(_GUI_INFO_PATH)
+    except Exception:
+        pass
+def _gui_stop_all_playback():
+    """/cmd の stop と同じ処理(再生プロセス・Qobuz/SoundCloud/YouTube Music への停止指示)。"""
+    global stop_playback, _gui_radio_stop, _gui_radio_leave, _gui_radio_next
+    import sys as _sys
+    stop_playback = True
+    if _gui_radio_active:       # ラジオ: ループへ「止めてメニューへ戻る」を伝える(プロセスだけ止めると「切断」扱いになる)
+        with _GUI_MENU_LOCK:
+            _gui_radio_leave, _gui_radio_next, _gui_radio_stop = True, None, True
+    for proc in list(current_processes.values()):
+        if proc and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+    # Qobuz: _stop_flag + 全プリバッファ中断
+    _qobuz = _sys.modules.get('qji_qobuzdsp')
+    if _qobuz:
+        _qobuz._stop_flag = True
+        _qobuz._gui_abort = True      # 複数アルバム/プレイリストも続けて再生しない(新しい再生の依頼で解除される)
+        try: _qobuz._pb_abort_all()
+        except Exception: pass
+    # SoundCloud: remote フラグ + terminate
+    _sc = _sys.modules.get('qji_soundcloud')
+    if _sc:
+        _sc._remote_stop_flag = True
+        for proc in list(_sc._procs.values()):
+            if proc and proc.poll() is None:
+                try: proc.terminate()
+                except Exception: pass
+    # YouTube Music: remote フラグ + terminate
+    _yt = _sys.modules.get('qji_ytmusic')
+    if _yt:
+        _yt._remote_stop_flag = True
+        for proc in list(_yt._procs.values()):
+            if proc and proc.poll() is None:
+                try: proc.terminate()
+                except Exception: pass
+
+# ===== ★ 音源選択の土台: メイン画面をキーボードとGUIの両方から操作する =====
+# メイン画面の input() を _gui_menu_input() に置き換え、キー入力とGUIからの依頼を同時に待つ。
+# GUIからの依頼(pending)は「メイン画面で待っている最中」か「ローカル再生を止めた直後」にだけ受け付け、
+# 20秒以内にメニューへ戻らなければ捨てる(後から突然始まらないように)。
+_GUI_MENU_LOCK = threading.RLock()
+_gui_menu_waiting = False       # メイン画面の入力待ちの最中なら True
+_gui_menu_pending = None        # GUIからの依頼 {'kind':..., 'ts':...}
+# ── AirPlay / DLNA レシーバー(GUIから開始・停止) ──
+_gui_receiver_kind = None       # 'airplay' / 'dlna': 受信画面にいる間(キーボードから入った場合も)。GUIが「受信中」と表示し、止められる
+_gui_receiver_auto = False      # GUIから始めたとき True: 名前の入力などの入力待ちを、既定値で自動的に進める(端末を触らなくてよい)
+_gui_receiver_stop = False      # GUIからの「受信を止めてメニューへ」の依頼(AirPlay/DLNA のキー待ちループが見る)
+_gui_receiver_name = ''         # 受信中の名前(iPhone/Mac や BubbleUPnP の一覧に出る名前)
+_gui_receiver_error = None      # (理由, 時刻): 受信を始められなかった理由。GUIが一定時間だけ表示する
+_GUI_RECEIVER_ERROR_TTL = 60.0
+_gui_play_session = False       # ローカル再生(play_music_with_mode_switching)の最中なら True
+_GUI_MENU_PENDING_TTL = 20.0
+_gui_menu_stdin_buf = b''
+# kind → メイン画面の選択肢に相当する入力。
+# param を持つもの(第2段階)は「条件(value)つき」: メイン画面の 1〜6 の入力+cursesの選択を省き、
+# 同じ検索関数(get_tracks_by_*)で作った曲リストを、_gui_play_conditional_source() が再生する。
+_GUI_SRC_SENTINEL = '\x00gui-source'   # キーボードからは入力できない値(メニューの選択肢と衝突しない)
+_GUI_SRC_LIMIT = 200                   # メイン画面の選曲と同じ上限
+_GUI_SOURCES = {
+    'random_all': {'label': '全曲ランダム再生', 'choice': '0'},
+    'tempo':      {'label': 'テンポで選ぶ',   'name': 'テンポ',   'choice': _GUI_SRC_SENTINEL, 'param': 'tempo', 'mode': 'tempo'},
+    'composer':   {'label': '作曲家で選ぶ',   'name': '作曲家',   'choice': _GUI_SRC_SENTINEL, 'param': 'text', 'mode': 'composer'},
+    'performer':  {'label': '演奏者で選ぶ',   'name': '演奏者',   'choice': _GUI_SRC_SENTINEL, 'param': 'text', 'mode': 'performer'},
+    'conductor':  {'label': '指揮者で選ぶ',   'name': '指揮者',   'choice': _GUI_SRC_SENTINEL, 'param': 'text', 'mode': 'conductor'},
+    'genre':      {'label': 'ジャンルで選ぶ', 'name': 'ジャンル', 'choice': _GUI_SRC_SENTINEL, 'param': 'text', 'mode': 'genre'},
+    'mood':       {'label': 'ムードで選ぶ',   'name': 'ムード',   'choice': _GUI_SRC_SENTINEL, 'param': 'text', 'mode': 'mood'},
+    'mood_group': {'label': 'ムードのグループで選ぶ', 'name': 'ムードのグループ', 'choice': _GUI_SRC_SENTINEL, 'param': 'text', 'mode': 'mood'},
+    # --- 第2段階の後半: キーワード検索[7] / 複数条件[8] / お気に入り[K] ---
+    # mode が None のものは、メイン画面の [8]・[K] と同じく current_playback_mode を変えない
+    'keyword':        {'label': 'キーワードで検索', 'name': 'キーワード', 'choice': _GUI_SRC_SENTINEL, 'param': 'text', 'mode': 'keyword'},
+    'multi':          {'label': '複数条件で選ぶ', 'name': '複数条件', 'choice': _GUI_SRC_SENTINEL, 'param': 'filters', 'mode': None},
+    'favorites':      {'label': 'お気に入りを再生', 'name': 'お気に入り', 'choice': _GUI_SRC_SENTINEL, 'param': 'tag', 'mode': None},
+    'favorite_track': {'label': 'お気に入りの1曲を再生', 'name': 'お気に入り', 'choice': _GUI_SRC_SENTINEL, 'param': 'text', 'mode': None},
+    # --- ジャケット選曲: アルバム(フォルダー)を、[J]で選んだときと同じフォルダーモードで再生 ---
+    'album':          {'label': 'アルバムを再生', 'name': 'アルバム', 'choice': _GUI_SRC_SENTINEL, 'param': 'album', 'mode': 'folder'},
+    # --- ラジオ(第3段階): value=局のURL(RADIO_STATIONS にあるものだけ)。曲リストの代わりに [局] を1件持つ ---
+    'radio':          {'label': 'ラジオ', 'name': 'ラジオ', 'choice': _GUI_SRC_SENTINEL, 'param': 'radio', 'mode': None},
+    # --- Qobuz: メイン画面の [QB] と同じ。曲の選択は従来どおりブラウザーUI(ジャケット表示)で行い、GUIは再生・音場の操作を受け持つ ---
+    'qobuz':          {'label': 'Qobuz(ブラウザーで選ぶ)', 'choice': 'qb'},
+    # --- DLNA/UPnP・AirPlay レシーバー: メイン画面の [DL] / [AP] と同じ。再生は iPhone/Mac/BubbleUPnP 等の側で行う ---
+    'dlna':           {'label': 'DLNA/UPnPレシーバー(BubbleUPnP 等から)', 'choice': 'dl'},
+    'airplay':        {'label': 'AirPlayレシーバー(iPhone / Mac から)', 'choice': 'ap'},
+    # --- Qjiの終了: メイン画面の [q] と同じ(GUIの音源一覧には出さない。GUIの「Qjiを終了」ボタンが action:'quit' で使う) ---
+    'quit':           {'label': 'Qjiの終了', 'choice': 'q', 'hidden': True},
+}
+
+
+# ===== ★ Qobuz(GUI): qji_qobuzdsp.py の run() の最中かどうか・状態・操作 =====
+# qji_qobuzdsp.py が持つ印(_gui_active ほか)と gui_*() 関数を、sys.modules 経由で読む。
+# モジュール未読み込み(=まだ Qobuz に入っていない)なら、すべて「Qobuzではない」として扱う。
+def _gui_qobuz_mod():
+    """Qobuz画面にいる(qji_qobuzdsp.run() の最中)なら、そのモジュール。いなければ None"""
+    _m = sys.modules.get('qji_qobuzdsp')
+    return _m if (_m is not None and getattr(_m, '_gui_active', False) and hasattr(_m, 'gui_info')) else None
+
+
+def _gui_qobuz_info():
+    """GET /api/state の qobuz: Qobuz画面なら {active, playing, title, artist, album, fmt, filter_preset, ...}、そうでなければ {'active': False}"""
+    _m = _gui_qobuz_mod()
+    if _m is None:
+        return {'active': False}
+    try:
+        return _m.gui_info() or {'active': False}
+    except Exception:
+        return {'active': False}
+
+
+def _gui_show_receiver_cover(kind):
+    """AirPlay / DLNA 受信中の jacket_show。端末の [i] と同じく、受信側が最後に保存したカバー画像を feh で出し直す。
+    受信中は current_track_info(曲情報)が空で、ローカルの再生用の画像も無いので、専用の保存先を直接使う。"""
+    global _feh_proc
+    path = '/tmp/qji_airplay_covers/current_cover.jpg' if kind == 'airplay' else '/tmp/gmediarender_covers/current_cover.jpg'
+    if not os.path.exists(path):
+        return {'result': 'error', 'error': 'no_cover'}       # まだカバーアートが届いていない(曲が始まると届く)
+    try:
+        subprocess.run(['pkill', '-f', 'feh.*current_cover'], capture_output=True)    # 表示中でも一度閉じて出し直す(二重表示を防ぐ)
+        time.sleep(0.1)
+        env = dict(os.environ); env.setdefault('DISPLAY', ':0')
+        if kind == 'airplay':
+            # 曲が変わるたびに画像ファイルが書き換わるので、受信側と同じ --auto-reload で追従させる
+            _feh_proc = subprocess.Popen(['feh', '--fullscreen', '--auto-zoom', '--borderless', '--no-menus',
+                                          '--auto-reload', '2', '--title', 'Now Playing', path],
+                                         env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            subprocess.Popen(['feh', '--fullscreen', '--auto-zoom', '--borderless', '--no-menus', '--title', 'Now Playing', path],
+                             env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except FileNotFoundError:
+        return {'result': 'error', 'error': 'no_feh'}
+    except Exception as _e:
+        return {'result': 'error', 'error': f'show_failed: {_e}'}
+    terminal_print(f"\n   🖼️ [GUI] ジャケット画像再表示: {os.path.basename(path)}")
+    return {'result': 'ok', 'file': os.path.basename(path), 'mode': kind}
+
+
+def _gui_api_cover_command():
+    """POST /cmd の jacket_show: Esc/q で消したジャケット画像(デスクトップ表示)を再表示する(端末の [i] キーと同じ)。
+    Qobuz画面ならQobuzの画像、AirPlay/DLNA受信中ならそのカバーアート、それ以外は再生中の曲の画像。
+    result: ok(file) / error(no_cover: 表示できる画像がない)"""
+    global current_image_path
+    _recv = _gui_receiver_active()
+    if _recv in ('airplay', 'dlna'):
+        return _gui_show_receiver_cover(_recv)
+    _m = _gui_qobuz_mod()
+    if _m is not None:
+        _r = _m.gui_show_cover()
+        if _r == 'ok':
+            return {'result': 'ok', 'mode': 'qobuz'}
+        return {'result': 'error', 'error': 'no_cover'}
+    if _gui_radio_active:
+        return {'result': 'error', 'error': 'no_cover'}     # ラジオにジャケットは無い(前の曲の画像を出さない)
+    _img = current_image_path
+    if not _img or not os.path.exists(_img):
+        if current_playing_track and current_playing_track.get('path'):
+            _img = find_cover_image_safe(current_playing_track['path'])
+    _ap_cover = '/tmp/qji_airplay_covers/current_cover.jpg'      # AirPlay: shairport-sync のカバーアート
+    if (not _img or not os.path.exists(_img)) and _airplay_active and os.path.exists(_ap_cover):
+        _img = _ap_cover
+    if not _img or not os.path.exists(_img):
+        return {'result': 'error', 'error': 'no_cover'}
+    try:
+        _feh = current_processes.get('feh')
+        if _feh and _feh.poll() is None:
+            try:
+                _feh.terminate()
+                _feh.wait(timeout=1)
+            except Exception:
+                pass
+        current_processes['feh'] = show_cover_image(_img)
+    except Exception as _e:
+        return {'result': 'error', 'error': f'show_failed: {_e}'}
+    if not current_processes.get('feh'):
+        return {'result': 'error', 'error': 'no_feh'}
+    terminal_print(f"\n   🖼️ [GUI] ジャケット画像再表示: {os.path.basename(_img)}")
+    return {'result': 'ok', 'file': os.path.basename(_img)}
+
+
+def _gui_api_qobuz_command(data):
+    """POST /cmd の prev / qobuz_browser を処理する(Qobuz画面のときだけ)。
+    result: ok / noop(前の曲へ: 再生中でない) / error(not_qobuz・no_browser)"""
+    action = data.get('action')
+    _m = _gui_qobuz_mod()
+    if _m is None:
+        return {'result': 'error', 'error': 'not_qobuz'}
+    if action == 'prev':
+        return {'result': 'ok' if _m.gui_prev() else 'noop'}
+    if action == 'qobuz_browser':
+        if not getattr(_m, '_gui_browser_ok', False):
+            return {'result': 'error', 'error': 'no_browser'}
+        terminal_print("\n   🌐 [GUI] Qobuzのブラウザー画面を開き直します")
+        return {'result': 'ok' if _m.gui_open_browser() else 'error', 'url': 'http://localhost:8080'}
+    return {'result': 'error', 'error': 'invalid_action'}
+
+# ===== ★ ラジオ(GUI): 局の一覧・自分の局の追加/削除・再生/停止 =====
+# 標準の局は RADIO_STATIONS。GUIから追加した局は ~/.qji/radio_stations.json に保存し、起動時に RADIO_STATIONS の末尾へ足す
+# (端末の [R] のラジオメニューにも同じ局が出る)。URLは http / https のみ。
+RADIO_USER_FILE = os.path.join(_GUI_INFO_DIR, 'radio_stations.json')
+_RADIO_USER_MAX = 50
+_RADIO_LOCK = threading.RLock()
+_gui_radio_active = False       # ラジオ再生中(play_radio_stream の最中)なら True。端末の [R] から始めた場合も立つ
+_gui_radio_now = None           # いま再生中の局(辞書)
+_gui_radio_stop = False         # GUIからの「止める/局を切り替える」依頼。play_radio_stream のループが見つけて抜ける
+_gui_radio_next = None          # 局の切替依頼(次に再生する局)
+_gui_radio_restart = False      # GUIからのフィルター変更の反映依頼。本体のループが見て、設定を反映して接続し直す([c]と同じ再起動)
+_gui_radio_leave = False        # 止めてメニューへ戻る依頼(止める/メニューに戻る/別の音源)。_gui_radio_run が見て、局メニューにも留まらない
+
+
+def _radio_clean_text(v, maxlen, required=False):
+    """名前・説明などの検査。制御文字なし・長さ上限。戻り値: 整えた文字列 / 不正なら None"""
+    if v is None:
+        v = ''
+    if not isinstance(v, str):
+        return None
+    v = v.strip()
+    if len(v) > maxlen or any(ord(c) < 32 or ord(c) == 127 for c in v):
+        return None
+    if required and not v:
+        return None
+    return v
+
+
+def _radio_clean_url(v):
+    """局のURLの検査(http/https・ホスト名あり・空白や制御文字なし・500文字まで)。不正なら None"""
+    if not isinstance(v, str):
+        return None
+    v = v.strip()
+    if not v or len(v) > 500 or any(ord(c) <= 32 or ord(c) == 127 for c in v):
+        return None
+    try:
+        u = _urlp.urlsplit(v)
+        host = u.hostname
+        u.port   # 不正なポートはここで ValueError
+    except ValueError:
+        return None
+    if u.scheme.lower() not in ('http', 'https') or not host:
+        return None
+    return v
+
+
+def _radio_find(url):
+    with _RADIO_LOCK:
+        for s in RADIO_STATIONS:
+            if s.get('url') == url:
+                return s
+    return None
+
+
+def _radio_load_user_stations():
+    """起動時に呼ぶ。保存済みの自分の局を RADIO_STATIONS の末尾へ足す(不正な行・重複は読み飛ばす)"""
+    try:
+        with open(RADIO_USER_FILE, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return
+    except Exception as e:
+        print(f"⚠️ 自分のラジオ局の一覧({RADIO_USER_FILE})を読み込めませんでした: {e}")
+        return
+    if not isinstance(data, list):
+        return
+    with _RADIO_LOCK:
+        urls = {s.get('url') for s in RADIO_STATIONS}
+        names = {str(s.get('name', '')).casefold() for s in RADIO_STATIONS}
+        added = 0
+        for d in data:
+            if not isinstance(d, dict) or added >= _RADIO_USER_MAX:
+                continue
+            name = _radio_clean_text(d.get('name'), 60, required=True)
+            url = _radio_clean_url(d.get('url'))
+            desc = _radio_clean_text(d.get('description'), 120)
+            country = _radio_clean_text(d.get('country'), 8)
+            if name is None or url is None or desc is None or country is None:
+                continue
+            if url in urls or name.casefold() in names:
+                continue
+            RADIO_STATIONS.append({'name': name, 'url': url, 'description': desc or '(自分で追加した局)',
+                                   'country': country or '🌐', 'user': True})
+            urls.add(url)
+            names.add(name.casefold())
+            added += 1
+
+
+def _radio_save_user_stations():
+    """自分の局だけを保存する(一時ファイルに書いてから置き換え)。戻り値: 成功したか"""
+    with _RADIO_LOCK:
+        rows = [{'name': s['name'], 'url': s['url'], 'description': s.get('description', ''), 'country': s.get('country', '')}
+                for s in RADIO_STATIONS if s.get('user')]
+    try:
+        os.makedirs(_GUI_INFO_DIR, mode=0o700, exist_ok=True)
+        tmp = RADIO_USER_FILE + f'.{os.getpid()}.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(rows, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, RADIO_USER_FILE)
+        return True
+    except Exception as e:
+        print(f"⚠️ 自分のラジオ局の一覧を保存できませんでした: {e}")
+        return False
+
+
+def _radio_station_rows():
+    """GUI用の局の一覧(保存済みの音場設定があるかも付ける)"""
+    try:
+        saved = set((load_presets().get('radio_stations') or {}).keys())
+    except Exception:
+        saved = set()
+    with _RADIO_LOCK:
+        return [{'url': s['url'], 'name': s['name'], 'description': s.get('description', ''),
+                 'country': s.get('country', ''), 'user': bool(s.get('user')), 'has_preset': s['url'] in saved}
+                for s in RADIO_STATIONS]
+
+
+def _gui_radio_state():
+    with _GUI_MENU_LOCK:
+        s = _gui_radio_now if _gui_radio_active else None
+    if not s:
+        return {'active': False}
+    return {'active': True, 'name': s.get('name', ''), 'url': s.get('url', ''),
+            'country': s.get('country', ''), 'description': s.get('description', '')}
+
+
+def _gui_api_radio(data):
+    """POST /cmd の radio_stations / radio_add / radio_remove を処理する"""
+    action = data.get('action')
+    if action == 'radio_stations':
+        return {'result': 'ok', 'stations': _radio_station_rows(), 'radio': _gui_radio_state(), 'user_max': _RADIO_USER_MAX}
+    if action == 'radio_add':
+        name = _radio_clean_text(data.get('name'), 60, required=True)
+        if name is None:
+            return {'result': 'error', 'error': 'invalid_value', 'field': 'name'}
+        url = _radio_clean_url(data.get('url'))
+        if url is None:
+            return {'result': 'error', 'error': 'invalid_value', 'field': 'url'}
+        desc = _radio_clean_text(data.get('description'), 120)
+        if desc is None:
+            return {'result': 'error', 'error': 'invalid_value', 'field': 'description'}
+        country = _radio_clean_text(data.get('country'), 8)
+        if country is None:
+            return {'result': 'error', 'error': 'invalid_value', 'field': 'country'}
+        with _RADIO_LOCK:
+            if sum(1 for s in RADIO_STATIONS if s.get('user')) >= _RADIO_USER_MAX:
+                return {'result': 'error', 'error': 'limit', 'user_max': _RADIO_USER_MAX}
+            for s in RADIO_STATIONS:
+                if s.get('url') == url:
+                    return {'result': 'exists', 'field': 'url', 'name': s.get('name', '')}
+                if str(s.get('name', '')).casefold() == name.casefold():
+                    return {'result': 'exists', 'field': 'name', 'name': s.get('name', '')}
+            RADIO_STATIONS.append({'name': name, 'url': url, 'description': desc or '(自分で追加した局)',
+                                   'country': country or '🌐', 'user': True})
+            ok = _radio_save_user_stations()
+        out = {'result': 'ok', 'name': name, 'url': url, 'stations': _radio_station_rows()}
+        if not ok:
+            out['saved'] = False      # 追加はこの起動中だけ有効(ファイルに保存できなかった)
+        return out
+    if action == 'radio_remove':
+        url = data.get('url')
+        if not isinstance(url, str):
+            return {'result': 'error', 'error': 'invalid_value'}
+        with _RADIO_LOCK:
+            s = _radio_find(url)
+            if s is None:
+                return {'result': 'error', 'error': 'not_found'}
+            if not s.get('user'):
+                return {'result': 'error', 'error': 'builtin'}
+            RADIO_STATIONS.remove(s)
+            ok = _radio_save_user_stations()
+        out = {'result': 'ok', 'name': s.get('name', ''), 'stations': _radio_station_rows()}
+        if not ok:
+            out['saved'] = False
+        return out
+    return {'result': 'error', 'error': 'invalid_action'}
+
+
+def _gui_radio_restart_clear():
+    global _gui_radio_restart
+    _gui_radio_restart = False
+
+
+def _gui_radio_run(station):
+    """ラジオを再生する入口(GUIからの開始・端末の [R] のメニュー共通)。GUIから局の切替が来たら続けて再生する。
+    戻り値: True=GUIの「止める/メニューに戻る/別の音源」で抜けた(呼び出し側の局メニューにも留まらずメイン画面へ戻る)"""
+    global _gui_radio_next, _gui_radio_leave
+    with _GUI_MENU_LOCK:
+        _gui_radio_next, _gui_radio_leave = None, False
+    st = station
+    while st:
+        play_radio_stream(st)
+        with _GUI_MENU_LOCK:
+            st, _gui_radio_next = _gui_radio_next, None
+            if _gui_radio_leave:
+                st = None
+    with _GUI_MENU_LOCK:
+        left, _gui_radio_leave = _gui_radio_leave, False
+    return left
+
+
+_radio_load_user_stations()
+
+_GUI_MOOD_GROUP_LABELS = {   # メイン画面の「6. ムード → 2. ムードグループ」と同じ説明
+    'positive': 'ポジティブ(明るい・エネルギッシュ)',
+    'negative': 'ネガティブ(メランコリー・激しい)',
+    'neutral':  'ニュートラル(穏やか・環境音楽・普通)',
+}
+_gui_menu_taken = None          # 受け付けたGUIの依頼(条件つき音源)。interactive_mode が _gui_play_conditional_source() で取り出す
+# ターミナルのジャケット選曲([J]/[N])は、メイン画面とは別の「ループ」で次のアルバムを待つ(q+Enterか、ブラウザのクリック)。
+# GUIの to_menu / source をそこでも受けるため、ループの最中は _gui_jacket_loop を立て、GUIの依頼があれば
+# _gui_jacket_abort を立てて、ループ側が見つけて抜ける(メイン画面に戻ると、受け付けた依頼が実行される)。
+_gui_jacket_loop = False        # [J]/[N] のジャケット選曲ループの最中なら True
+# 予約(アルバムを順に再生する)と、「いまの曲のフォルダー再生」(GUI)
+_gui_play_natural_end = False   # 直前の再生が「リストの最後まで再生して終わった」なら True(エンジンが立てる。q・GUIの停止では False)
+_gui_queue = []                 # 予約: [{'folder','name','count','start'}]。GUIから始めたアルバム再生が自然に終わったら、先頭から順に再生
+_GUI_QUEUE_MAX = 100
+_GUI_Q_LOCK = threading.Lock()
+_gui_album_run_active = False   # 予約を処理できる再生(GUIから始めたアルバム再生)の最中なら True
+_gui_jacket_abort = False       # GUIから「メニューに戻る/別の音源」の依頼があった
+
+
+def _gui_jacket_loop_begin():
+    global _gui_jacket_loop, _gui_jacket_abort
+    with _GUI_MENU_LOCK:
+        _gui_jacket_loop, _gui_jacket_abort = True, False
+
+
+def _gui_jacket_loop_end():
+    global _gui_jacket_loop, _gui_jacket_abort
+    with _GUI_MENU_LOCK:
+        _gui_jacket_loop, _gui_jacket_abort = False, False
+
+
+def _gui_menu_pending_kind():
+    with _GUI_MENU_LOCK:
+        p = _gui_menu_pending
+        if p and time.time() - p['ts'] <= _GUI_MENU_PENDING_TTL:
+            return p['kind']
+    return None
+
+
+def _gui_menu_pending_value():
+    """実行待ちの依頼が条件つきなら、その表示用ラベル(例: 作曲家「ベートーヴェン」)。なければ None"""
+    with _GUI_MENU_LOCK:
+        p = _gui_menu_pending
+        if p and time.time() - p['ts'] <= _GUI_MENU_PENDING_TTL:
+            return p.get('value_label')
+    return None
+
+
+def _gui_receiver_active():
+    """AirPlay / DLNA の受信画面にいるなら 'airplay' / 'dlna'。いなければ None"""
+    return _gui_receiver_kind
+
+
+def _gui_receiver_fail(msg):
+    """受信を始められなかった理由を、GUIに見せるために覚える(端末にも出す)"""
+    global _gui_receiver_error
+    _gui_receiver_error = (str(msg), time.time())
+    print(f'   ⚠️ {msg}')
+
+
+def _recv_input(prompt, default=''):
+    """AirPlay / DLNA の起動中の input()。GUIから始めたときは、待たずに既定値で進む(端末を触らなくてよい)"""
+    if _gui_receiver_auto:
+        print(f'{prompt}{default or "(既定)"}  ← GUIから開始したので自動で進みます')
+        return default
+    return input(prompt)
+
+
+def _gui_receiver_error_now():
+    e = _gui_receiver_error
+    if e and time.time() - e[1] <= _GUI_RECEIVER_ERROR_TTL:
+        return e[0]
+    return None
+
+
+def _gui_menu_state():
+    with _GUI_MENU_LOCK:
+        return {
+            'at_menu': bool(_gui_menu_waiting),
+            'local_session': bool(_gui_play_session),
+            'jacket_loop': bool(_gui_jacket_loop),   # ターミナルのジャケット選曲([J]/[N])の画面にいる
+            'folder_mode': bool(_gui_play_session and current_playback_mode == 'folder'),   # フォルダー再生中(「いまの曲のフォルダー再生」は不要)
+            'queue': _gui_queue_view(),               # アルバムの予約
+            'queue_run': bool(_gui_album_run_active), # True=予約は、いまのアルバムが終わったら自動で進む
+            'radio_active': bool(_gui_radio_active),  # ラジオ再生中(GUIから止める/局を切り替えられる)
+            'qobuz_active': _gui_qobuz_mod() is not None,   # Qobuz画面(ブラウザーで選曲)。GUIから止める/メインメニューへ戻れる
+            'receiver': _gui_receiver_active(),       # 'airplay' / 'dlna'(受信画面)。GUIから止められる
+            'receiver_name': _gui_receiver_name if _gui_receiver_active() else '',
+            'receiver_error': _gui_receiver_error_now(),   # 直前に始められなかった理由(一定時間だけ)
+            'pending': _gui_menu_pending_kind(),
+            'pending_value': _gui_menu_pending_value(),
+            'sources': [{'kind': k, 'label': v['label'], 'param': v.get('param')} for k, v in _GUI_SOURCES.items() if not v.get('hidden')],
+        }
+
+
+def _gui_menu_input(prompt):
+    """メイン画面の input() の代わり。キーボード(Enterで確定)とGUIからの依頼の両方を待つ。
+    GUIからの依頼があれば、対応するメニュー番号の文字列を返す。stdin が無い/閉じている場合は input() と同じく EOFError。"""
+    global _gui_menu_waiting, _gui_menu_pending, _gui_menu_stdin_buf, _gui_menu_taken
+    global _gui_receiver_auto, _gui_receiver_stop, _gui_receiver_error
+    _gui_receiver_auto = False       # 前回の取り残しを消す(キーボードで AP/DL を選んだときは、これまでどおり端末で入力する)
+    try:
+        fd = sys.stdin.fileno()
+    except Exception:
+        raise EOFError
+    print(prompt, end='', flush=True)
+    _gui_jacket_loop_end()   # メイン画面で待っているなら、ジャケット選曲のループはもう終わっている(印の取り残し防止)
+    with _GUI_MENU_LOCK:
+        _gui_menu_waiting = True
+    try:
+        while True:
+            kind = None
+            with _GUI_MENU_LOCK:
+                p, _gui_menu_pending = _gui_menu_pending, None
+                if p and time.time() - p['ts'] <= _GUI_MENU_PENDING_TTL and p['kind'] in _GUI_SOURCES:
+                    kind = p['kind']
+                    _gui_menu_waiting = False
+                    _gui_menu_taken = p if _GUI_SOURCES[kind].get('param') else None
+            if kind:
+                _desc = _GUI_SOURCES[kind]['label']
+                if p.get('value_label'):
+                    _desc = f"{_GUI_SOURCES[kind].get('name', _desc)}「{p['value_label']}」"
+                print(f"\n🖥️ [GUI] {_desc}を開始します" if kind != 'quit' else "\n🖥️ [GUI] Qjiを終了します")
+                if kind in ('airplay', 'dlna'):
+                    _gui_receiver_auto, _gui_receiver_stop, _gui_receiver_error = True, False, None
+                return _GUI_SOURCES[kind]['choice']
+            nl = _gui_menu_stdin_buf.find(b'\n')
+            if nl >= 0:
+                line, _gui_menu_stdin_buf = _gui_menu_stdin_buf[:nl], _gui_menu_stdin_buf[nl + 1:]
+                with _GUI_MENU_LOCK:
+                    _gui_menu_waiting = False
+                return line.decode('utf-8', 'replace')
+            try:
+                ready = select.select([fd], [], [], 0.2)[0]
+            except (OSError, ValueError):
+                raise EOFError
+            if ready:
+                data = os.read(fd, 4096)
+                if not data:
+                    if _gui_menu_stdin_buf:
+                        line, _gui_menu_stdin_buf = _gui_menu_stdin_buf, b''
+                        return line.decode('utf-8', 'replace')
+                    raise EOFError
+                _gui_menu_stdin_buf += data
+    finally:
+        with _GUI_MENU_LOCK:
+            _gui_menu_waiting = False
+
+
+_GUI_MULTI_TEXT_KEYS = ('composer', 'performer', 'conductor', 'genre', 'mood', 'keyword')
+_GUI_MULTI_LIMIT = 500       # メイン画面の [8] と同じ上限
+_GUI_KEYWORD_LIMIT = 200     # メイン画面の [7] と同じ上限
+
+
+def _gui_text_ok(v):
+    return isinstance(v, str) and 0 < len(v.strip()) <= 200 and not any(ord(c) < 32 for c in v)
+
+
+def _gui_multi_value(raw):
+    """複数条件の value を検証して正規化する。
+    形式: {'tempo': {'value': 50〜200, 'tolerance': 1〜60}, 'composer': '…', 'performer': '…', 'conductor': '…',
+           'genre': '…', 'mood': '…', 'keyword': '…'} (指定したものだけ。空の文字は無視)。条件が1つも無い/未知のキーは不正"""
+    if not isinstance(raw, dict):
+        return None
+    out = {}
+    for k, v in raw.items():
+        if k == 'tempo':
+            if not isinstance(v, dict):
+                return None
+            try:
+                if isinstance(v.get('value'), bool) or isinstance(v.get('tolerance', 10), bool):
+                    raise ValueError
+                tv = int(round(float(v.get('value'))))
+                tol = int(round(float(v.get('tolerance', 10))))
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if not (50 <= tv <= 200 and 1 <= tol <= 60):
+                return None
+            out['tempo'] = {'value': tv, 'tolerance': tol}
+        elif k in _GUI_MULTI_TEXT_KEYS:
+            if v is None or (isinstance(v, str) and not v.strip()):
+                continue
+            if not _gui_text_ok(v):
+                return None
+            out[k] = v.strip()
+        else:
+            return None
+    return out or None
+
+
+def _gui_multi_filters(value):
+    """正規化済みの複数条件 → get_tracks_by_filters に渡す filters"""
+    f = {k: v for k, v in value.items() if k != 'tempo'}
+    if 'tempo' in value:
+        f['tempo'] = (value['tempo']['value'], value['tempo']['tolerance'])
+    return f
+
+
+def _gui_source_value(kind, raw):
+    """source の value を検証して正規化する。戻り値: (value, エラー名)。テンポは 50〜200 の整数、ムードのグループは positive/negative/neutral。
+    multi は辞書(_gui_multi_value)、favorites は空(全曲)またはタグ名、favorite_track はお気に入りの曲のパス"""
+    spec = _GUI_SOURCES[kind]
+    if kind == 'album':
+        f = _gui_jk_folder_ok(raw)
+        return (f, None) if f else (None, 'invalid_value')
+    if kind == 'radio':     # 局のURL(RADIO_STATIONS にあるものだけ。任意のURLは再生させない)
+        return (raw, None) if isinstance(raw, str) and _radio_find(raw) else (None, 'invalid_value')
+    if kind == 'multi':
+        v = _gui_multi_value(raw)
+        return (v, None) if v else (None, 'invalid_value')
+    if kind == 'favorites':
+        if raw is None or (isinstance(raw, str) and not raw.strip()):
+            return '', None
+        return (raw.strip(), None) if _gui_text_ok(raw) else (None, 'invalid_value')
+    if spec.get('param') == 'tempo':
+        try:
+            if isinstance(raw, bool):
+                raise ValueError
+            v = int(round(float(str(raw).strip())))
+        except (TypeError, ValueError, OverflowError):
+            return None, 'invalid_value'
+        return (v, None) if 50 <= v <= 200 else (None, 'invalid_value')
+    if not isinstance(raw, str):
+        return None, 'invalid_value'
+    v = raw.strip()
+    if not v or len(v) > 200 or any(ord(c) < 32 for c in v):
+        return None, 'invalid_value'
+    if kind == 'mood_group' and v not in MOOD_GROUPS:
+        return None, 'invalid_value'
+    return v, None
+
+
+def _gui_source_value_label(kind, value):
+    if kind == 'tempo':
+        return f'{value}±10 BPM'
+    if kind == 'multi':
+        names = {'composer': '作曲家', 'performer': '演奏者', 'conductor': '指揮者', 'genre': 'ジャンル',
+                 'mood': 'ムード', 'keyword': 'キーワード'}
+        parts = []
+        if 'tempo' in value:
+            parts.append(f"テンポ {value['tempo']['value']}±{value['tempo']['tolerance']} BPM")
+        parts += [f'{names[k]} {value[k]}' for k in _GUI_MULTI_TEXT_KEYS if k in value]
+        return ' / '.join(parts)
+    if kind == 'album':
+        return os.path.basename(str(value).rstrip('/')) or str(value)
+    if kind == 'radio':
+        s = _radio_find(value)
+        return str(s.get('name', '')) if s else str(value)
+    if kind == 'favorites':
+        return f'タグ「{value}」' if value else '全曲'
+    if kind == 'favorite_track':
+        for f in load_favorites():
+            if f.get('path') == value:
+                return str(f.get('title') or os.path.basename(value))
+        return os.path.basename(value)
+    if kind == 'mood_group':
+        return _GUI_MOOD_GROUP_LABELS.get(value, value)
+    return str(value)
+
+
+def _gui_source_playlist(kind, value):
+    """メイン画面の 1〜6 と同じ検索関数で曲リストを作る(上限200曲・シャッフル済み)。"""
+    if kind == 'tempo':
+        return get_tracks_by_tempo(value, tolerance=10, limit=_GUI_SRC_LIMIT)
+    if kind == 'radio':     # 曲リストの代わりに、局を1件(辞書のコピー)
+        s = _radio_find(value)
+        if s is None:
+            raise ValueError('radio')
+        return [dict(s)]
+    if kind == 'keyword':
+        return get_tracks_by_keyword(value, limit=_GUI_KEYWORD_LIMIT)
+    if kind == 'multi':
+        return get_tracks_by_filters(_gui_multi_filters(value), limit=_GUI_MULTI_LIMIT)
+    if kind in ('favorites', 'favorite_track'):
+        return _gui_favorites_playlist(value, by_path=(kind == 'favorite_track'))
+    fn = {'composer': get_tracks_by_composer, 'performer': get_tracks_by_performer,
+          'conductor': get_tracks_by_conductor, 'genre': get_tracks_by_genre,
+          'mood': get_tracks_by_mood, 'mood_group': get_tracks_by_mood_group}[kind]
+    return fn(value, limit=_GUI_SRC_LIMIT)
+
+
+def _gui_play_conditional_source():
+    """interactive_mode から呼ぶ。GUIで条件を選んだ音源(テンポ/作曲家/…)を再生する。
+    メイン画面の 1〜6 の枝と同じく current_playback_mode を設定してから play_music_with_mode_switching に渡す。"""
+    global current_playback_mode, _gui_menu_taken, current_folder_tracks, current_playlist
+    with _GUI_MENU_LOCK:
+        p, _gui_menu_taken = _gui_menu_taken, None
+    if not p or not p.get('playlist') or p['kind'] not in _GUI_SOURCES:
+        print("⚠️ GUIからの選曲情報がありません")
+        return
+    if p['kind'] == 'album':   # ジャケット選曲: メイン画面の [J] と同じ入口(状態を初期化してフォルダーモードで再生)
+        cleanup_processes()
+        current_folder_tracks = []
+        current_playlist = []
+        _gui_album_run(p)
+        return
+    if p['kind'] == 'radio':   # ラジオ: 曲リストではなく局を再生する
+        st = p['playlist'][0]
+        print(f"\n📻 ラジオ「{st.get('name', '')}」を始めます")
+        _gui_radio_run(st)
+        return
+    spec = _GUI_SOURCES[p['kind']]
+    if spec.get('mode'):
+        current_playback_mode = spec['mode']
+    print(f"\n🔍 {spec.get('name', '')}'{p.get('value_label', '')}'の曲 → {len(p['playlist'])}曲が見つかりました")
+    play_music_with_mode_switching(p['playlist'])
+
+
+def _gui_favorites_playlist(value, by_path=False):
+    """お気に入りの [K] と同じ曲リスト(ファイルが存在するものだけ)。by_path: 1曲(パスで指定。お気に入りに無ければ空)。
+    value が空なら全曲、タグ名なら大文字小文字を区別せず絞り込む。"""
+    favs = load_favorites()
+    if by_path:
+        sel = [f for f in favs if f.get('path') == value]
+    elif value:
+        sel = _favorites_matching_tag(favs, value)
+    else:
+        sel = favs
+    return [dict(f) for f in sel if os.path.exists(f.get('path', ''))]
+
+
+# --- 検索・複数条件のプレビュー / お気に入り一覧(読み取り専用。ターミナルには何も出さない) ---
+_GUI_DBC_TTL = 300.0                       # 検索のプレビュー用にDBを覚えておく時間(秒)。使われなければ次の問い合わせで捨てる
+_GUI_DBC_LOCK = threading.Lock()
+_GUI_PREVIEW_LOCK = threading.Lock()       # get_tracks_by_* は曲の辞書に印(_match_reason)を書くため、プレビューは1つずつ
+_gui_dbc = {'key': None, 'db': None, 'ts': 0.0}
+
+
+def _gui_db_cached():
+    """表示なしで読んだDB。ファイルの(更新時刻, サイズ)が同じで、直近に使われていれば使い回す。"""
+    try:
+        st = os.stat(DATABASE_FILE)
+    except OSError:
+        return None
+    key = (st.st_mtime_ns, st.st_size)
+    now = time.time()
+    with _GUI_DBC_LOCK:
+        if _gui_dbc['key'] == key and _gui_dbc['db'] is not None and now - _gui_dbc['ts'] <= _GUI_DBC_TTL:
+            _gui_dbc['ts'] = now
+            return _gui_dbc['db']
+    db = _gui_db_quiet()
+    with _GUI_DBC_LOCK:
+        if db is None:
+            _gui_dbc.update(key=None, db=None, ts=0.0)
+            return None
+        _gui_dbc.update(key=key, db=db, ts=time.time())
+    return db
+
+
+def _gui_track_sample(t, with_reasons=False):
+    d = {'title': str(t.get('title') or os.path.basename(t.get('path', '')) or '?'),
+         'artist': str(t.get('artist') or t.get('performer') or t.get('composer') or '')}
+    if with_reasons:
+        d['reasons'] = list(t.get('_match_reason') or [])
+    return d
+
+
+def _gui_api_source_preview(data):
+    """POST /cmd {"action":"source_preview","kind":"keyword"|"multi","value":…} — 条件に合う曲数と見本(再生はしない)。
+    count=該当する全曲数 / playable=実際に再生される曲数(上限つき)。keyword は reasons(マッチ箇所の内訳)も返す。"""
+    kind = data.get('kind')
+    if kind not in ('keyword', 'multi'):
+        return {'result': 'error', 'error': 'invalid_kind'}
+    value, err = _gui_source_value(kind, data.get('value'))
+    if err:
+        return {'result': 'error', 'error': err}
+    try:
+        db = _gui_db_cached()
+        if db is None:
+            return {'result': 'error', 'error': 'no_database'}
+        with _GUI_PREVIEW_LOCK:
+            if kind == 'keyword':
+                allm = get_tracks_by_keyword(value, limit=10 ** 9, db=db)
+                reasons = {}
+                for t in allm:
+                    for r in (t.get('_match_reason') or []):
+                        reasons[r] = reasons.get(r, 0) + 1
+                lim = _GUI_KEYWORD_LIMIT
+            else:
+                allm = get_tracks_by_filters(_gui_multi_filters(value), limit=10 ** 9, db=db)
+                reasons, lim = None, _GUI_MULTI_LIMIT
+            samples = [_gui_track_sample(t, kind == 'keyword') for t in sorted(allm, key=lambda t: str(t.get('title') or ''))[:8]]
+        out = {'result': 'ok', 'kind': kind, 'value': value, 'count': len(allm), 'playable': min(len(allm), lim), 'samples': samples}
+        if reasons is not None:
+            out['reasons'] = reasons
+        return out
+    except Exception as e:
+        return {'result': 'error', 'error': 'failed', 'detail': str(e)[:200]}
+
+
+def _gui_api_favorites_list():
+    """POST /cmd {"action":"favorites_list"} — お気に入りの一覧(タグごとの曲数つき)。tags の count/playable は、再生で実際に使う絞り込みと同じ数え方"""
+    try:
+        favs = load_favorites()
+        items = [{'path': f.get('path', ''), 'title': str(f.get('title') or '?'),
+                  'artist': str(f.get('artist') or f.get('performer') or f.get('composer') or ''),
+                  'tags': [str(t) for t in (f.get('tags') or [])], 'note': str(f.get('note') or ''),
+                  'exists': os.path.exists(f.get('path', ''))} for f in favs]
+        tags = []
+        for t, _n in sorted(_all_favorite_tags(favs).items(), key=lambda x: (-x[1], x[0])):
+            m = _favorites_matching_tag(favs, t)
+            tags.append({'value': t, 'count': len(m), 'playable': sum(1 for f in m if os.path.exists(f.get('path', '')))})
+        return {'result': 'ok', 'count': len(items), 'playable': sum(1 for i in items if i['exists']), 'tags': tags, 'items': items}
+    except Exception as e:
+        return {'result': 'error', 'error': 'failed', 'detail': str(e)[:200]}
+
+
+# --- 条件の候補(読み取り専用。ターミナルには何も出さない) ---
+_GUI_OPTION_KINDS = ('tempo', 'composer', 'performer', 'conductor', 'genre', 'mood')
+_GUI_OPTS_LOCK = threading.Lock()
+_gui_opts_cache = {'key': None, 'data': {}}     # DBファイルの(更新時刻, サイズ)が変わったら作り直す
+_GUI_TEMPO_RANGE = (50, 200)                     # メイン画面のテンポ入力と同じ範囲
+_GUI_TEMPO_TOL = 10
+
+
+def _gui_db_quiet():
+    """safe_load_database と同じ検証でDBを読む(表示は出さない)。読めなければ None。"""
+    try:
+        with open(DATABASE_FILE, 'r', encoding='utf-8') as f:
+            db = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(db, list):
+        return None
+    return [t for t in db if isinstance(t, dict) and 'features' in t and 'path' in t]
+
+
+def _gui_compute_options(kind, db):
+    if kind == 'tempo':
+        import bisect
+        seen, tempos = set(), []
+        for t in db:
+            path = t.get('path')
+            v = (t.get('features') or {}).get('tempo', 0)
+            if path and path not in seen and isinstance(v, (int, float)) and not isinstance(v, bool):
+                seen.add(path)
+                tempos.append(float(v))
+        tempos.sort()
+        lo_all, hi_all = _GUI_TEMPO_RANGE
+        hist = []
+        for lo in range(lo_all, hi_all, 10):
+            hi = lo + 10
+            n = (bisect.bisect_right(tempos, hi) if hi == hi_all else bisect.bisect_left(tempos, hi)) - bisect.bisect_left(tempos, lo)
+            hist.append({'from': lo, 'to': hi, 'count': n})
+        return {'name': 'テンポ', 'min': lo_all, 'max': hi_all, 'tolerance': _GUI_TEMPO_TOL,
+                'histogram': hist, 'in_range': sum(h['count'] for h in hist), 'total_tracks': len(db), '_tempos': tempos}
+    out = {'name': _GUI_SOURCES[kind]['name'], 'total_tracks': len(db),
+           'options': [{'value': v, 'count': c} for v, c in get_available_options(mode=kind, db=db)]}
+    if kind == 'mood':
+        groups = []
+        for g, moods in MOOD_GROUPS.items():
+            ms = {m.lower() for m in moods}
+            groups.append({'value': g, 'label': _GUI_MOOD_GROUP_LABELS.get(g, g),
+                           'count': sum(1 for t in db if str(t.get('mood') or '').lower() in ms)})
+        out['groups'] = groups
+    return out
+
+
+def _gui_source_options(kind, value=None):
+    try:
+        st = os.stat(DATABASE_FILE)
+        key = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return {'result': 'error', 'error': 'no_database'}
+    with _GUI_OPTS_LOCK:
+        if _gui_opts_cache['key'] != key:
+            _gui_opts_cache['key'], _gui_opts_cache['data'] = key, {}
+        cached = _gui_opts_cache['data'].get(kind)
+    if cached is None:
+        db = _gui_db_quiet()
+        if db is None:
+            return {'result': 'error', 'error': 'no_database'}
+        cached = _gui_compute_options(kind, db)
+        del db
+        with _GUI_OPTS_LOCK:
+            if _gui_opts_cache['key'] == key:
+                _gui_opts_cache['data'][kind] = cached
+    out = {'result': 'ok', 'kind': kind}
+    out.update({k: v for k, v in cached.items() if not k.startswith('_')})
+    if kind == 'tempo' and value is not None:
+        import bisect
+        v, err = _gui_source_value('tempo', value)
+        if err:
+            return {'result': 'error', 'error': err}
+        t = cached['_tempos']
+        out['value'] = v
+        out['matches'] = bisect.bisect_right(t, v + _GUI_TEMPO_TOL) - bisect.bisect_left(t, v - _GUI_TEMPO_TOL)
+    return out
+
+
+def _gui_api_source_options(data):
+    kind = data.get('kind')
+    if kind not in _GUI_OPTION_KINDS:
+        return {'result': 'error', 'error': 'invalid_kind'}
+    try:
+        return _gui_source_options(kind, data.get('value'))
+    except Exception as e:
+        return {'result': 'error', 'error': 'failed', 'detail': str(e)[:200]}
+
+
+def _gui_api_source_command(data):
+    """POST /cmd の source / source_options / to_menu を処理する。
+    result: ok / noop(すでにメニュー) / busy(error:not_at_menu) / timeout(止めたがメニューに戻らない)
+            / error(invalid_kind・invalid_value・no_tracks・search_failed)"""
+    global _gui_menu_pending, _gui_jacket_abort, _gui_radio_next, _gui_radio_stop, _gui_receiver_stop
+    action = data.get('action')
+    if action in ('folder_mode', 'queue_add', 'queue_remove', 'queue_move', 'queue_clear', 'queue_play_now'):
+        return _gui_api_queue(data)
+    if action == 'jacket_albums':
+        return _gui_api_jacket_albums(data)
+    if action == 'jacket_tracks':
+        return _gui_api_jacket_tracks(data)
+    if action == 'source_options':
+        return _gui_api_source_options(data)
+    if action == 'source_preview':
+        return _gui_api_source_preview(data)
+    if action == 'favorites_list':
+        return _gui_api_favorites_list()
+    if action in ('radio_stations', 'radio_add', 'radio_remove'):
+        return _gui_api_radio(data)
+    if action == 'quit':
+        # Qjiの終了: 再生/Qobuz/ラジオ中なら止めてメイン画面に戻り、[q] と同じ後始末をして終了する(接続情報も消える)
+        data = dict(data, action='source', kind='quit')
+        action = 'source'
+    kind = data.get('kind')
+    spec = _GUI_SOURCES.get(kind) if action == 'source' else None
+    if action == 'source' and spec is None:
+        return {'result': 'error', 'error': 'invalid_kind'}
+    value = playlist = None
+    if spec and spec.get('param'):
+        # 条件つき音源: 先に検証し、曲リストを作ってから(0曲ならいまの再生を止めずに)依頼を出す
+        value, err = _gui_source_value(kind, data.get('value'))
+        if err:
+            return {'result': 'error', 'error': err}
+        start = None
+        if kind == 'album':        # 開始曲番号(1始まり。省略なら先頭から)
+            start = data.get('start')
+            if start is not None and (isinstance(start, bool) or not isinstance(start, int) or start < 1):
+                return {'result': 'error', 'error': 'invalid_value'}
+        with _GUI_MENU_LOCK:
+            if not (_gui_menu_waiting or _gui_play_session or _gui_jacket_loop or _gui_radio_active or _gui_qobuz_mod() is not None
+                    or _gui_receiver_active()):
+                return {'result': 'busy', 'error': 'not_at_menu', 'menu': _gui_menu_state()}
+        try:
+            playlist = _gui_album_playlist(value, start) if kind == 'album' else _gui_source_playlist(kind, value)
+        except ValueError:
+            return {'result': 'error', 'error': 'invalid_value'}
+        except Exception as e:
+            return {'result': 'error', 'error': 'search_failed', 'detail': str(e)[:200]}
+        if not playlist:
+            return {'result': 'error', 'error': 'no_tracks', 'kind': kind, 'value': value, 'menu': _gui_menu_state()}
+    if action == 'source' and kind == 'qobuz' and _gui_qobuz_mod() is not None:
+        return {'result': 'noop', 'already': True, 'menu': _gui_menu_state()}   # すでにQobuz画面(ブラウザーは「ブラウザー画面を開く」で開き直す)
+    if action == 'source' and kind in ('airplay', 'dlna') and _gui_receiver_active() == kind:
+        return {'result': 'noop', 'already': True, 'menu': _gui_menu_state()}   # すでにその受信画面(止めるときは「メニューに戻る」)
+    if action == 'source' and kind == 'radio':
+        # ラジオ再生中に局を選んだ → 止めてメニューには戻らず、その場で局を切り替える(同じ局なら何もしない)
+        with _GUI_MENU_LOCK:
+            if _gui_radio_active and not _gui_menu_waiting:
+                _cur = (_gui_radio_now or {}).get('url')
+                if _cur == value:
+                    return {'result': 'noop', 'already': True, 'value': value, 'value_label': _gui_source_value_label(kind, value),
+                            'count': len(playlist), 'was_playing': True, 'menu': _gui_menu_state()}
+                _gui_queue_clear()
+                _gui_radio_next = playlist[0]
+                _gui_radio_stop = True
+                return {'result': 'ok', 'was_playing': True, 'switched': True, 'value': value,
+                        'value_label': _gui_source_value_label(kind, value), 'count': len(playlist), 'menu': _gui_menu_state()}
+    with _GUI_MENU_LOCK:
+        _qm = _gui_qobuz_mod()
+        _recv = _gui_receiver_active()
+        at_menu, session, jloop = _gui_menu_waiting, (_gui_play_session or _gui_radio_active or _qm is not None or _recv is not None), _gui_jacket_loop
+        if action == 'source' and (at_menu or session or jloop):
+            _gui_queue_clear()          # 別の音源を始める → 予約は消す
+            _gui_menu_pending = {'kind': kind, 'ts': time.time()}
+            if playlist is not None:
+                _gui_menu_pending.update(value=value, value_label=_gui_source_value_label(kind, value), playlist=playlist)
+    extra = {}
+    if playlist is not None:
+        extra = {'value': value, 'value_label': _gui_source_value_label(kind, value), 'count': len(playlist)}
+    if at_menu:
+        return dict({'result': 'noop' if action == 'to_menu' else 'ok', 'was_playing': False, 'menu': _gui_menu_state()}, **extra)
+    if not (session or jloop):
+        return {'result': 'busy', 'error': 'not_at_menu', 'menu': _gui_menu_state()}
+    # ローカル再生中: 止めてメニューに戻る(source の場合は戻った時点で pending が実行される)
+    # ターミナルのジャケット選曲([J]/[N])のループにいるときは、先に「抜けてほしい」印を立てる
+    # (再生が終わったあと q+Enter を待つ画面・ブラウザの選択を待つ画面でも、ここで抜けてメインに戻る)
+    if action == 'to_menu':
+        _gui_queue_clear()              # メニューに戻る(止める) → 予約は消す
+    if jloop:
+        with _GUI_MENU_LOCK:
+            _gui_jacket_abort = True
+    if _qm is not None:
+        _qm._gui_leave = True       # Qobuz画面から抜ける(ブラウザーも閉じる)。run() が戻るとメイン画面の入力待ちに戻る
+    if _recv:
+        # AirPlay / DLNA: プロセスを直接止めると「接続が切れた」扱いで再起動してしまうので、受信ループへ「止めて戻る」を伝える
+        _gui_receiver_stop = True
+    elif session:
+        _gui_stop_all_playback()
+    if action == 'source':
+        return dict({'result': 'ok', 'was_playing': bool(session), 'menu': _gui_menu_state()}, **extra)
+    for _ in range(150 if _recv else 80):          # 最大8秒(AirPlay/DLNAは後始末があるので15秒)、メニューへ戻るのを待つ
+        if _gui_menu_state()['at_menu']:
+            return {'result': 'ok', 'was_playing': bool(session), 'menu': _gui_menu_state()}
+        time.sleep(0.1)
+    return {'result': 'timeout', 'was_playing': bool(session), 'menu': _gui_menu_state()}
+
+# ===== ★ ジャケット選曲(GUI): アルバム一覧・曲一覧・アルバム再生 =====
+# ターミナルの [J](ジャケット画像から選曲) / [N](最近追加) と同じアルバム一覧を返し(読み取り専用)、
+# 選んだアルバムは source kind:album でフォルダーモード再生する。ターミナル側の「ブラウザのギャラリー」とは独立。
+# 集計(DB全体のジャケット探し)は時間がかかるため、裏のスレッドで行い、集計中は pending を返す。
+_GUI_JK_LIMIT = 1000          # ターミナルの [J] と同じ上限(アルバム数)
+_GUI_JK_RECENT_MAX = 100
+_GUI_JK_TTL = 600.0           # 一覧を使い回す時間(秒)。DBが更新されたら作り直す
+_GUI_JK_TTL_RECENT = 120.0    # 「最近追加」は新しいファイルが増えるので短め
+_GUI_JK_KEEP = 8              # 覚えておく一覧の数
+_GUI_JK_LOCK = threading.Lock()
+_gui_jk = {}                  # key -> {'state': running|done|error, 'ts', 'dbkey', 'res', 'err', 'detail'}
+_gui_jk_known = set()         # GUIに見せた(または DB にある)フォルダー。再生を許すのはこれだけ(正規化したパス)
+
+
+def _gui_jk_dbkey():
+    try:
+        st = os.stat(DATABASE_FILE)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _gui_jk_folder_ok(raw):
+    """GUIから渡されたフォルダーが、再生してよいもの(DBにある曲のフォルダー / 一覧で見せたフォルダー)なら
+    正規化したパスを返す。そうでなければ None(任意のパスを再生させないための検査)。"""
+    if not isinstance(raw, str) or not raw.strip() or len(raw) > 4096 or any(ord(c) < 32 for c in raw):
+        return None
+    norm = os.path.normpath(raw.strip())
+    if not os.path.isdir(norm):
+        return None
+    with _GUI_JK_LOCK:
+        if norm in _gui_jk_known:
+            return norm
+    db = _gui_db_cached()
+    if db:
+        for t in db:
+            p = t.get('path')
+            if p and os.path.normpath(os.path.dirname(p)) == norm:
+                with _GUI_JK_LOCK:
+                    _gui_jk_known.add(norm)
+                return norm
+    return None
+
+
+def _gui_jk_top(tracks, *keys):
+    """曲の辞書のうち、最も多い値(空・Unknown は除く)。keys は優先順"""
+    from collections import Counter
+    for key in keys:
+        c = Counter()
+        for t in tracks:
+            v = str(t.get(key) or '').strip()
+            if v and v.lower() not in ('unknown', 'none', '-'):
+                c[v] += 1
+        if c:
+            return c.most_common(1)[0][0]
+    return ''
+
+
+def _gui_jk_collect(tracks, limit, added=None):
+    """collect_album_covers と同じ手順(フォルダーごとにジャケット画像を探し、曲数の多い順に並べる)を、表示なしで行い、
+    名前・サブ・追加日時も付けて返す。戻り値: (albums, 見つかったアルバムの総数)"""
+    added = added or {}
+    folders, nocover = {}, set()
+    for t in tracks:
+        p = t.get('path')
+        if not p or not os.path.exists(p):
+            continue
+        folder = os.path.dirname(p)
+        if folder in nocover:
+            continue
+        ent = folders.get(folder)
+        if ent is None:
+            cover = find_cover_image_safe(p)
+            if not cover:
+                nocover.add(folder)
+                continue
+            ent = folders[folder] = {'cover': cover, 'tracks': []}
+        ent['tracks'].append(t)
+    rows = []
+    for folder, ent in folders.items():
+        tl = ent['tracks']
+        name = _gui_jk_top(tl, 'album') or os.path.basename(folder.rstrip('/')) or folder
+        sub = _gui_jk_top(tl, 'artist', 'performer', 'composer')
+        ts = added.get(folder)
+        if ts is None:
+            try:
+                ts = os.stat(folder).st_mtime
+            except OSError:
+                ts = 0
+        rows.append({'folder': folder, 'cover': ent['cover'], 'name': name, 'sub': sub, 'count': len(tl), 'added': ts})
+    rows.sort(key=lambda r: (-r['count'], r['name']))
+    total = len(rows)
+    rows = rows[:limit]
+    for i, r in enumerate(rows, 1):
+        r['id'] = i
+    return rows, total
+
+
+def _gui_jk_worker(key, ent, scope, n, value):
+    t0 = time.time()
+    try:
+        added = {}
+        if scope == 'recent':
+            tracks = []
+            for folder, ctime in get_recently_added_folders(n=n, quiet=True):
+                added[folder] = ctime
+                tracks.extend(get_folder_tracks(folder))
+            limit = n
+        else:
+            db = _gui_db_cached()
+            if db is None:
+                raise LookupError('no_database')
+            if scope == 'all':
+                tracks, limit = db, _GUI_JK_LIMIT
+            else:
+                with _GUI_PREVIEW_LOCK:
+                    tracks = get_tracks_by_filters(_gui_multi_filters(value), limit=10 ** 9, db=db)
+                limit = _GUI_JK_LIMIT
+        albums, total = _gui_jk_collect(tracks, limit, added)
+        with _GUI_JK_LOCK:
+            for a in albums:
+                _gui_jk_known.add(os.path.normpath(a['folder']))
+            res = {'result': 'ok', 'scope': scope, 'count': len(albums), 'total_albums': total,
+                   'truncated': total > len(albums), 'tracks_considered': len(tracks),
+                   'elapsed': round(time.time() - t0, 1), 'albums': albums}
+            ent.update(state='done', res=res, ts=time.time())
+            if len(_gui_jk) > _GUI_JK_KEEP:       # 古い一覧から捨てる
+                for k in sorted((k for k, v in _gui_jk.items() if v['state'] != 'running' and k != key),
+                                key=lambda k: _gui_jk[k]['ts'])[:len(_gui_jk) - _GUI_JK_KEEP]:
+                    _gui_jk.pop(k, None)
+    except LookupError as e:
+        with _GUI_JK_LOCK:
+            ent.update(state='error', err=str(e), detail='', ts=time.time())
+    except Exception as e:
+        with _GUI_JK_LOCK:
+            ent.update(state='error', err='failed', detail=str(e)[:200], ts=time.time())
+
+
+def _gui_api_jacket_albums(data):
+    """POST /cmd {"action":"jacket_albums","scope":"all"|"recent"|"filter",...} — アルバム一覧(読み取り専用)。
+    集計中は result:pending。同じ依頼をくり返すと、集計が終わった時点で result:ok(albums つき)になる。"""
+    scope = data.get('scope')
+    n, value, dbkey = 0, None, None
+    if scope == 'recent':
+        raw = data.get('n', 10)
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or int(raw) != raw or not 1 <= int(raw) <= _GUI_JK_RECENT_MAX:
+            return {'result': 'error', 'error': 'invalid_value'}
+        n = int(raw)
+        key, ttl = ('recent', n), _GUI_JK_TTL_RECENT
+    elif scope in ('all', 'filter'):
+        dbkey = _gui_jk_dbkey()
+        if dbkey is None:
+            return {'result': 'error', 'error': 'no_database'}
+        if scope == 'filter':
+            value = _gui_multi_value(data.get('filters'))
+            if not value:
+                return {'result': 'error', 'error': 'invalid_value'}
+            key = ('filter', json.dumps(value, sort_keys=True, ensure_ascii=False))
+        else:
+            key = ('all',)
+        ttl = _GUI_JK_TTL
+    else:
+        return {'result': 'error', 'error': 'invalid_kind'}
+    now = time.time()
+    with _GUI_JK_LOCK:
+        ent = _gui_jk.get(key)
+        if ent and ent['state'] == 'running':
+            return {'result': 'pending', 'scope': scope, 'elapsed': round(now - ent['ts'], 1)}
+        if ent and ent['state'] == 'error':
+            _gui_jk.pop(key, None)
+            return {'result': 'error', 'error': ent['err'], 'detail': ent.get('detail', '')}
+        if (ent and ent['state'] == 'done' and not data.get('refresh')
+                and now - ent['ts'] <= ttl and ent.get('dbkey') == dbkey):
+            return dict(ent['res'], cached=True)
+        ent = {'state': 'running', 'ts': now, 'dbkey': dbkey}
+        _gui_jk[key] = ent
+    threading.Thread(target=_gui_jk_worker, args=(key, ent, scope, n, value), daemon=True).start()
+    return {'result': 'pending', 'scope': scope, 'elapsed': 0.0}
+
+
+def _gui_api_jacket_tracks(data):
+    """POST /cmd {"action":"jacket_tracks","folder":"…"} — アルバム(フォルダー)の曲一覧(開始曲の選択用。読み取り専用)"""
+    folder = _gui_jk_folder_ok(data.get('folder'))
+    if not folder:
+        return {'result': 'error', 'error': 'invalid_value'}
+    try:
+        tracks = get_folder_tracks(folder)
+    except Exception as e:
+        return {'result': 'error', 'error': 'failed', 'detail': str(e)[:200]}
+    if not tracks:
+        return {'result': 'error', 'error': 'no_tracks'}
+    return {'result': 'ok', 'folder': folder, 'count': len(tracks),
+            'tracks': [{'n': i, 'title': str(t.get('title') or t.get('filename') or '?'), 'artist': str(t.get('artist') or '')}
+                       for i, t in enumerate(tracks, 1)]}
+
+
+def _gui_album_playlist(folder, start=None):
+    """アルバムの曲リスト。start(1始まり)があれば、その曲から(メイン画面の [J] の「開始曲番号」と同じ)。範囲外は ValueError"""
+    tracks = get_folder_tracks(folder)
+    if start is None or not tracks:
+        return tracks
+    if start > len(tracks):
+        raise ValueError('start')
+    return tracks[start - 1:]
+
+
+# ===== ★ 予約(アルバムを順に再生)と、いまの曲のフォルダー再生 =====
+# ・予約は Qji 本体が持つ(GUIを閉じても続く)。GUIから始めたアルバム再生が「最後まで再生して終わった」ときだけ次のアルバムへ進む。
+#   q・GUIの停止/メニューに戻る・別の音源は、予約を消して止まる。ターミナルの [J] のギャラリーで始めた再生は、予約を処理できない。
+# ・「いまの曲のフォルダー再生」は、再生中のキー [f] と同じ(終わったら元のプレイリストの、中断した曲の頭から続ける)。
+
+
+def _gui_queue_view():
+    with _GUI_Q_LOCK:
+        return [{'folder': x['folder'], 'name': x['name'], 'count': x['count'], 'start': x.get('start')} for x in _gui_queue]
+
+
+def _gui_queue_clear():
+    with _GUI_Q_LOCK:
+        _gui_queue.clear()
+
+
+def _gui_album_run(p):
+    """アルバム(フォルダーモード)を再生し、自然に終わったら予約の次のアルバムへ進む"""
+    global _gui_album_run_active, _gui_play_natural_end, current_folder_tracks, current_playlist, current_playback_mode
+    with _GUI_MENU_LOCK:
+        _gui_album_run_active = True
+    try:
+        cur = p
+        while True:
+            cleanup_processes()
+            current_folder_tracks = []
+            current_playlist = []
+            print(f"\\n📂 フォルダ: {cur.get('value_label', '')}")
+            print(f"🎵 {len(cur['playlist'])}曲をフォルダーモードで再生します")
+            _gui_play_natural_end = False
+            play_music_with_mode_switching({'mode': 'folder', 'tracks': cur['playlist']})
+            if not _gui_play_natural_end:      # q・GUIの停止・エラーなどで終わった → 予約は進めない
+                return
+            nxt = None
+            while nxt is None:
+                with _GUI_Q_LOCK:
+                    it = _gui_queue.pop(0) if _gui_queue else None
+                if it is None:
+                    return
+                try:
+                    tracks = _gui_album_playlist(it['folder'], it.get('start'))
+                except Exception:
+                    tracks = []
+                if tracks:
+                    nxt = {'value_label': it['name'], 'playlist': tracks}
+                else:
+                    print(f"⚠️ 予約のアルバムを読み込めませんでした: {it['name']}")
+            print("➡️ 予約した次のアルバムを再生します")
+            cur = nxt
+    finally:
+        if current_playback_mode == 'folder':      # 通常再生のフォルダーモードは、終わってもモードが残る → 戻す(「フォルダー再生中」の誤判定を防ぐ)
+            current_playback_mode = 'tempo'
+        with _GUI_MENU_LOCK:
+            _gui_album_run_active = False
+
+
+def _gui_api_gapless(data):
+    """POST /cmd {"action":"gapless","value":true|false} — ギャップレス再生のON/OFF(メイン画面の [Z] と同じ設定)。
+    value を省略すると反転する。効くのは、これから始めるアルバム(フォルダー)再生から(いま鳴っている再生は変わらない)。"""
+    global gapless_mode_enabled
+    v = data.get('value', None)
+    _qm = _gui_qobuz_mod()
+    if _qm is not None:
+        # Qobuz画面: Qobuz側の設定([G]と同じ。次の曲間から反映)
+        cur = bool(_gui_qobuz_info().get('gapless'))
+        if v is None:
+            new = not cur
+        elif isinstance(v, bool):
+            new = v
+        else:
+            return {'result': 'error', 'error': 'invalid_value'}
+        if new != cur:
+            _qm.gui_set_gapless(new)
+            print(f"\n🖥️ [GUI] 🔗 ギャップレス再生(Qobuz): {'ON' if new else 'OFF'}(次の曲間から)")
+        return {'result': 'ok' if new != cur else 'noop', 'gapless': new, 'next_album_only': False, 'qobuz': True}
+    if v is None:
+        new = not gapless_mode_enabled
+    elif isinstance(v, bool):
+        new = v
+    else:
+        return {'result': 'error', 'error': 'invalid_value'}
+    changed = new != gapless_mode_enabled
+    gapless_mode_enabled = new
+    if changed:
+        print(f"\n🖥️ [GUI] 🔗 ギャップレス再生: {'ON' if new else 'OFF'}(次に始めるアルバム再生から)")
+    return {'result': 'ok' if changed else 'noop', 'gapless': bool(gapless_mode_enabled),
+            'next_album_only': bool(_gui_play_session)}
+
+
+def _gui_api_folder_mode():
+    """POST /cmd {"action":"folder_mode"} — 再生中の曲のフォルダーを再生する。終わったら、元のプレイリストの中断した曲の頭から続ける([f]と同じ)"""
+    global current_playback_mode, current_folder_tracks, mode_change_requested
+    with _GUI_MENU_LOCK:
+        session = _gui_play_session
+    if not session:
+        return {'result': 'busy', 'error': 'not_playing'}
+    if current_playback_mode == 'folder':
+        return {'result': 'noop', 'error': 'already_folder'}
+    tr = current_playing_track
+    path = tr.get('path') if isinstance(tr, dict) else None
+    if not path:
+        return {'result': 'error', 'error': 'no_track'}
+    folder = os.path.dirname(path)
+    tracks = get_folder_tracks(folder)
+    if not tracks:
+        return {'result': 'error', 'error': 'no_tracks'}
+    current_folder_tracks = tracks
+    current_playback_mode = 'folder'
+    mode_change_requested = True
+    print(f"\\n🖥️ [GUI] 📁 フォルダーモードに切り替え: {len(tracks)}曲")
+    return {'result': 'ok', 'folder': os.path.basename(folder.rstrip('/')) or folder, 'count': len(tracks)}
+
+
+def _gui_api_queue(data):
+    """予約: queue_add / queue_remove / queue_move / queue_clear / queue_play_now (と folder_mode)"""
+    action = data.get('action')
+    if action == 'folder_mode':
+        return _gui_api_folder_mode()
+    if action == 'queue_clear':
+        _gui_queue_clear()
+        return {'result': 'ok', 'queue': _gui_queue_view()}
+    if action in ('queue_remove', 'queue_move'):
+        def _int(v):
+            return v if isinstance(v, int) and not isinstance(v, bool) else None
+        i = _int(data.get('index'))
+        with _GUI_Q_LOCK:
+            if i is None or not 0 <= i < len(_gui_queue):
+                return {'result': 'error', 'error': 'invalid_value'}
+            if action == 'queue_remove':
+                _gui_queue.pop(i)
+            else:
+                j = _int(data.get('to'))
+                if j is None or not 0 <= j < len(_gui_queue):
+                    return {'result': 'error', 'error': 'invalid_value'}
+                _gui_queue.insert(j, _gui_queue.pop(i))
+        return {'result': 'ok', 'queue': _gui_queue_view()}
+    if action == 'queue_play_now':
+        with _GUI_Q_LOCK:
+            first = _gui_queue.pop(0) if _gui_queue else None
+            rest = list(_gui_queue)
+        if first is None:
+            return {'result': 'error', 'error': 'empty_queue'}
+        r = _gui_api_source_command({'action': 'source', 'kind': 'album', 'value': first['folder'], 'start': first.get('start')})
+        with _GUI_Q_LOCK:      # 別の音源として始めるとき予約は消える → 残りを戻す
+            _gui_queue[:] = rest if r.get('result') == 'ok' else [first] + rest
+        r['queue'] = _gui_queue_view()
+        return r
+    # ---- queue_add ----
+    items = data.get('items')
+    if not isinstance(items, list) or not 1 <= len(items) <= 50:
+        return {'result': 'error', 'error': 'invalid_value'}
+    entries = []
+    for it in items:
+        if not isinstance(it, dict):
+            return {'result': 'error', 'error': 'invalid_value'}
+        folder = _gui_jk_folder_ok(it.get('folder'))
+        start = it.get('start')
+        if not folder or (start is not None and (isinstance(start, bool) or not isinstance(start, int) or start < 1)):
+            return {'result': 'error', 'error': 'invalid_value'}
+        try:
+            n = len(get_folder_tracks(folder))
+        except Exception:
+            n = 0
+        if n == 0 or (start and start > n):
+            return {'result': 'error', 'error': 'no_tracks' if n == 0 else 'invalid_value'}
+        nm = it.get('name')
+        entries.append({'folder': folder, 'start': start or None, 'count': n - ((start or 1) - 1),
+                        'name': (str(nm)[:200] if isinstance(nm, str) and nm.strip() else (os.path.basename(folder.rstrip('/')) or folder))})
+    with _GUI_MENU_LOCK:
+        at_menu, session, jloop, runact = _gui_menu_waiting, _gui_play_session, _gui_jacket_loop, _gui_album_run_active
+    if jloop:
+        return {'result': 'error', 'error': 'queue_unavailable', 'menu': _gui_menu_state()}
+    if not (at_menu or session):
+        return {'result': 'busy', 'error': 'not_at_menu', 'menu': _gui_menu_state()}
+    with _GUI_Q_LOCK:
+        if len(_gui_queue) + len(entries) > _GUI_QUEUE_MAX:
+            return {'result': 'error', 'error': 'queue_full'}
+    # メニュー待ちでも再生は始めない(予約に入れるだけ。始めるのは queue_play_now =「予約を再生」。先頭から順に進む)
+    with _GUI_Q_LOCK:
+        _gui_queue.extend(entries)
+    return {'result': 'ok', 'added': len(entries), 'started': False, 'waiting': bool(at_menu),
+            'manual': bool(session and not runact), 'queue': _gui_queue_view()}
+
+
+# ===== ★★★ end of GUI API ★★★ =====
 
 
 def start_now_playing_server():
@@ -1633,6 +3740,18 @@ def start_now_playing_server():
                 self.send_header('Cache-Control', 'no-store')
                 self.end_headers()
                 self.wfile.write(_body)
+            elif _p == '/api/state':
+                try:
+                    _body = json.dumps(_gui_api_state(), ensure_ascii=False).encode('utf-8')
+                    self.send_response(200)
+                except Exception:
+                    _body = b'{"result":"error"}'
+                    self.send_response(500)
+                self.send_header('Content-Type', 'application/json; charset=utf-8')
+                self.send_header('Content-Length', str(len(_body)))
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                self.wfile.write(_body)
             elif _p == '/events':
                 if not _np_sse_acquire():
                     self.send_response(503)
@@ -1667,6 +3786,7 @@ def start_now_playing_server():
                             'preset_label': FILTER_PRESET_LABELS.get(
                                                 current_filter_preset, current_filter_preset),
                             'gain_db':      get_live_gain_db(),
+                            'receiver':     _gui_receiver_active() or '',      # 'airplay' / 'dlna'(受信中): 画面の「次の曲へ」「再生を終了」を無効にする
                         }
                         if payload != last_sent:
                             line = 'data: ' + json.dumps(payload, ensure_ascii=False) + '\n\n'
@@ -1714,7 +3834,14 @@ def start_now_playing_server():
 
                 global next_track_requested, stop_playback
                 msg = 'unknown'
-                if action == 'next':
+                _noop_reason = None
+                if action in ('next', 'stop') and _gui_receiver_active():
+                    # AirPlay/DLNA の受信中: 再生プロセスを止めると、AirPlay は接続が切れた扱いで再起動し、DLNA は受信自体が終わってしまう。
+                    # 曲の操作は送る側の機器で行う。受信を止めるのは GUI の「再生を止めてメニューに戻る」(to_menu)
+                    msg = 'noop'; _noop_reason = 'receiver'
+                elif action == 'next' and _gui_radio_active:
+                    msg = 'noop'     # ラジオに「次の曲」は無い(プロセスを止めるとラジオが終わってしまう)
+                elif action == 'next':
                     next_track_requested = True
                     # ローカル再生プロセスをスキップ
                     for proc in list(current_processes.values()):
@@ -1748,37 +3875,19 @@ def start_now_playing_server():
                                 except Exception: pass
                     msg = 'ok'
                 elif action == 'stop':
-                    stop_playback = True
-                    for proc in list(current_processes.values()):
-                        if proc and proc.poll() is None:
-                            try:
-                                proc.terminate()
-                            except Exception:
-                                pass
-                    # Qobuz: _stop_flag + 全プリバッファ中断
-                    import sys as _sys
-                    _qobuz = _sys.modules.get('qji_qobuzdsp')
-                    if _qobuz:
-                        _qobuz._stop_flag = True
-                        try: _qobuz._pb_abort_all()
-                        except Exception: pass
-                    # SoundCloud: remote フラグ + terminate
-                    _sc = _sys.modules.get('qji_soundcloud')
-                    if _sc:
-                        _sc._remote_stop_flag = True
-                        for proc in list(_sc._procs.values()):
-                            if proc and proc.poll() is None:
-                                try: proc.terminate()
-                                except Exception: pass
-                    # YouTube Music: remote フラグ + terminate
-                    _yt = _sys.modules.get('qji_ytmusic')
-                    if _yt:
-                        _yt._remote_stop_flag = True
-                        for proc in list(_yt._procs.values()):
-                            if proc and proc.poll() is None:
-                                try: proc.terminate()
-                                except Exception: pass
+                    _gui_stop_all_playback()
                     msg = 'ok'
+
+                elif action in ('prev', 'qobuz_browser', 'jacket_show'):
+                    # ★ GUI補助アプリ用: Qobuz画面の「前の曲へ」・ブラウザー画面を開き直す
+                    resp = _json.dumps(_gui_api_cover_command() if action == 'jacket_show' else _gui_api_qobuz_command(data),
+                                       ensure_ascii=False).encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json; charset=utf-8')
+                    self.send_header('Content-Length', str(len(resp)))
+                    self.end_headers()
+                    self.wfile.write(resp)
+                    return
 
                 elif action == 'set_volume':
                     _val = data.get('value', 0)
@@ -1799,7 +3908,89 @@ def start_now_playing_server():
                     self.wfile.write(resp)
                     return
 
-                resp = _json.dumps({'result': msg}).encode('utf-8')
+                elif action in ('dsp_venue', 'dsp_bypass'):
+                    # ★ GUI補助アプリ用: 音場切替/バイパス（切替に約4秒かかるため、この応答は完了後に返る）
+                    resp = _json.dumps(_gui_api_dsp_command(data), ensure_ascii=False).encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json; charset=utf-8')
+                    self.send_header('Content-Length', str(len(resp)))
+                    self.end_headers()
+                    self.wfile.write(resp)
+                    return
+
+                elif action in ('dac_list', 'dac_set'):
+                    # ★ GUI補助アプリ用: 出力カードの再設定(端末の [X] 相当)。dac_set は再起動に約5秒かかり、応答は完了後に返る
+                    resp = _json.dumps(_gui_api_dac_command(data), ensure_ascii=False).encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json; charset=utf-8')
+                    self.send_header('Content-Length', str(len(resp)))
+                    self.end_headers()
+                    self.wfile.write(resp)
+                    return
+
+                elif action in ('field_set', 'field_reset'):
+                    # ★ GUI補助アプリ用: 音場プリセット([e])
+                    resp = _json.dumps(_gui_api_field_command(data), ensure_ascii=False).encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json; charset=utf-8')
+                    self.send_header('Content-Length', str(len(resp)))
+                    self.end_headers()
+                    self.wfile.write(resp)
+                    return
+
+                elif action == 'gapless':
+                    # ★ GUI補助アプリ用: ギャップレス再生のON/OFF
+                    resp = _json.dumps(_gui_api_gapless(data), ensure_ascii=False).encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json; charset=utf-8')
+                    self.send_header('Content-Length', str(len(resp)))
+                    self.end_headers()
+                    self.wfile.write(resp)
+                    return
+
+                elif action == 'airplay_preset':
+                    # ★ GUI補助アプリ用: AirPlay音場メモリー([m])
+                    resp = _json.dumps(_gui_api_airplay_command(data), ensure_ascii=False).encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json; charset=utf-8')
+                    self.send_header('Content-Length', str(len(resp)))
+                    self.end_headers()
+                    self.wfile.write(resp)
+                    return
+
+                elif action in ('field_memory', 'profile_preview', 'profile_save'):
+                    # ★ GUI補助アプリ用: 音場プリセットの記憶([m]相当)と、音源プロファイルの保存([s]相当)
+                    _fn = _gui_api_field_memory_command if action == 'field_memory' else _gui_api_profile_command
+                    resp = _json.dumps(_fn(data), ensure_ascii=False).encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json; charset=utf-8')
+                    self.send_header('Content-Length', str(len(resp)))
+                    self.end_headers()
+                    self.wfile.write(resp)
+                    return
+
+                elif action == 'filter_preset':
+                    # ★ GUI補助アプリ用: フィルター([c]相当・ローカル再生のみ)
+                    resp = _json.dumps(_gui_api_filter_command(data), ensure_ascii=False).encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json; charset=utf-8')
+                    self.send_header('Content-Length', str(len(resp)))
+                    self.end_headers()
+                    self.wfile.write(resp)
+                    return
+
+                elif action in ('source', 'quit', 'to_menu', 'source_options', 'source_preview', 'favorites_list', 'jacket_albums', 'jacket_tracks',
+                    'radio_stations', 'radio_add', 'radio_remove', 'folder_mode', 'queue_add', 'queue_remove', 'queue_move', 'queue_clear', 'queue_play_now'):
+                    # ★ GUI補助アプリ用: 音源の選択(メイン画面の操作)・再生を止めてメニューに戻る
+                    resp = _json.dumps(_gui_api_source_command(data), ensure_ascii=False).encode('utf-8')
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json; charset=utf-8')
+                    self.send_header('Content-Length', str(len(resp)))
+                    self.end_headers()
+                    self.wfile.write(resp)
+                    return
+
+                resp = _json.dumps({'result': msg, **({'reason': _noop_reason} if _noop_reason else {})}).encode('utf-8')
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json; charset=utf-8')
                 self.send_header('Content-Length', str(len(resp)))
@@ -1831,6 +4022,7 @@ def start_now_playing_server():
     ip = get_local_ip()
     _NP_SEC['token'] = _secrets.token_urlsafe(9)  # this session's passcode
     _NP_SEC['pin'] = _np_new_pin()  # 6-digit PIN for phones
+    _gui_api_write_info()  # ★ GUI補助アプリ用の接続情報(~/.qji/gui.json)
     _np_q = ''  # the URLs stay short and plain: phones sign in with the PIN (or the QR code)
     print(f"\n📱 Now Playingミラー起動中!")
     print(f"   🖼  ジャケット表示  → http://{ip}:{NOW_PLAYING_PORT}/{_np_q}")
@@ -1844,6 +4036,7 @@ def stop_now_playing_server():
     """Now Playingサーバーを停止"""
     global now_playing_server_running, now_playing_server_instance
     now_playing_server_running = False
+    _gui_api_remove_info()
     if now_playing_server_instance:
         try:
             now_playing_server_instance.server_close()
@@ -3881,7 +6074,8 @@ def switch_dsp_venue(dsp_choice):
     """
     global current_dsp_venue
     try:
-        return _switch_dsp_venue_impl(dsp_choice)
+        with _DSP_SWITCH_LOCK:
+            return _switch_dsp_venue_impl(dsp_choice)
     except Exception as _e:
         # ★★★ 最終防衛ライン ★★★
         # ここで例外を握りつぶさないと、keyboard_listener()のwhileループを
@@ -4266,8 +6460,10 @@ def toggle_dsp_bypass():
         if current_dsp_venue == '0':
             _back = _dsp_venue_before_bypass or '1'
             terminal_print(f"\n🎛️ DSPバイパスを解除し、{DSP_VENUE_LABELS.get(_back, 'V' + _back)} に戻します...")
-            return _switch_dsp_venue_impl(_back)
-        return _enable_dsp_bypass()
+            with _DSP_SWITCH_LOCK:
+                return _switch_dsp_venue_impl(_back)
+        with _DSP_SWITCH_LOCK:
+            return _enable_dsp_bypass()
     except Exception as _e:
         terminal_print(f"❌ DSPバイパス切替中に予期しないエラー: {_e}")
         terminal_print("💡 再生は継続します。状態が不安定な場合は [1]〜[8] で音場を選び直してください。")
@@ -4387,6 +6583,34 @@ def _scan_dac_list():
     return _dac_list
 
 
+def _find_loopback_device():
+    """★ GUI/--dsp 用: /proc/asound/cards から ALSA Loopback のカードを探し 'hw:N,0' を返す(無ければ None)。"""
+    try:
+        with open('/proc/asound/cards', 'r') as _f:
+            for _line in _f:
+                _m = re.match(r'^\s*(\d+)\s+\[([^\]]+)\]', _line)
+                if _m and 'Loopback' in _m.group(2):
+                    return f'hw:{_m.group(1)},0'
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_dac_arg(_dac_list, _arg):
+    """★ GUI/--dac 用: 一覧のキー('2'や'b')、またはdevice文字列('plughw:2,0'/'hw:2,0'など)から
+    DAC候補を1つ選ぶ。見つからなければ None（呼び出し側は通常の対話選択へ戻る）。"""
+    if not _arg:
+        return None
+    _a = str(_arg).strip()
+    if _a in _dac_list:
+        return _dac_list[_a]['device'], _dac_list[_a]
+    _norm = lambda d: str(d).replace('plughw:', 'hw:')
+    for _k, _v in _dac_list.items():
+        if _a == _v['device'] or _norm(_a) == _norm(_v['device']):
+            return _v['device'], _v
+    return None
+
+
 def _select_dac_interactive(_dac_list):
     """Qji標準スタイルでDAC選択メニューを表示する。Enterのみでhw:2,0を自動選択。"""
     print('\n' + '=' * 60)
@@ -4422,8 +6646,12 @@ def _select_dac_interactive(_dac_list):
     return _dac_device, _dac_info
 
 
+_dsp_output_current = None   # ★ GUI用: いまDSP(CamillaDSP)が使っている出力先 {'device','name','type'}。_write_dsp_output_device が記録する
+
+
 def _write_dsp_output_device(_dac_device, _dac_info):
     """spatial_final.yml内のplayback deviceを行単位で書き換える（正規表現不使用）"""
+    global _dsp_output_current
     _HOME = os.path.expanduser("~")
     _yml_path = f'{_HOME}/camilladsp_test/spatial_final.yml'
     _is_bluealsa = _dac_info['type'] == 'bluealsa'
@@ -4460,6 +6688,9 @@ def _write_dsp_output_device(_dac_device, _dac_info):
         print(f'🔊 DSP出力: {_dac_device} / {_target_format}')
         if not _device_replaced:
             print('⚠️ device行が見つかりませんでした')
+        else:
+            _dsp_output_current = {'device': _dac_device, 'name': str(_dac_info.get('name', '')),
+                                   'type': str(_dac_info.get('type', ''))}
         return _device_replaced
     except Exception as _e2:
         print(f'⚠️ デバイス設定エラー: {_e2}')
@@ -4513,6 +6744,14 @@ def reinitialize_dsp_output():
         _bi3._wobble_proc = None
         print("⚠️ wobbleスクリプトの場所が分からないため、wobbleは起動していません（音場自体は出力されます）")
 
+    # ★ ウォッチドッグ再起動（shutdown_dsp() で止まっているため、CamillaDSP死活監視を復帰させる）
+    #   起動時・音場切替([1]〜[8])・GUI版の出力カード再設定と同じ。これが無いと [X] のあと監視が外れたままになる
+    _watchdog_log = open('/tmp/cdsp_watchdog.log', 'w')
+    _bi3._watchdog_proc = subprocess.Popen(
+        ['python3', f'{_HOME}/camilladsp_test/cdsp_watchdog.py'],
+        stdout=_watchdog_log, stderr=_watchdog_log
+    )
+
     # ★★★ USB出力デジタルノイズ対策（オートサスペンド無効化+RT優先度付与） ★★★
     _usb_cnum = card_num_from_alsa_device(_dac_device)
     _bi3._qji_usb_cnum = _usb_cnum  # ★ 状態表示・再付与用に記録
@@ -4523,6 +6762,155 @@ def reinitialize_dsp_output():
         optimize_usb_audio_output(_usb_cnum, extra_pids=_extra_pids)
 
     print(f"✅ DSPを再起動しました。新しい出力先: {_dac_device}")
+
+# ===========================================================================
+# ★★★ GUI: 出力カードの再設定（メイン画面の [X]「DSP出力デバイスの再認識」と同じ働き） ★★★
+#   端末の [X] は、CamillaDSP/wobble を止める → DACを走査して番号で選ぶ(input) → 再起動、という対話式。
+#   こちらはGUIから「選んだカード」を受け取って、同じ流れを非対話で行う(端末の reinitialize_dsp_output は変更していない)。
+#   ・音場の切替([1]〜[8])と同じ排他ロック(_DSP_SWITCH_LOCK)を使う。再生中でも使える(約5秒、音が止まる)。
+#   ・同じカードを選んでも、必ず掴み直す(DACをつなぎ直したあとに使うのが主な用途のため)。
+#   ・選んだカードでCamillaDSPが起動できなければ、元の設定に戻して再起動する(無音のまま残さない)。
+# ===========================================================================
+def _gui_output_state():
+    """GET /api/state の output: いまのDSP出力先 {'device','name','type'}。まだ分からなければ None"""
+    _c = _dsp_output_current
+    return dict(_c) if _c else None
+
+
+def _gui_dac_options():
+    """DSP出力先の候補一覧(GUIの選択肢用)。起動時の選択・端末の [X] と同じ走査(_scan_dac_list)を使う"""
+    _cur = _gui_output_state()
+    _out = []
+    for _k, _v in sorted(_scan_dac_list().items()):
+        _out.append({'key': _k, 'device': _v['device'], 'name': _v['name'], 'type': _v['type'],
+                     'current': bool(_cur and _cur['device'] == _v['device'])})
+    return _out
+
+
+def _gui_restart_dsp_output(_dac_device, _dac_info):
+    """選んだ出力先で、CamillaDSP + wobble + ウォッチドッグを再起動する。排他ロックは呼び出し側が持つこと。
+    戻り値: 'ok'(切り替わった) / 'write_failed'(設定を書き換えられず、何も止めていない)
+            / 'restored'(新しい出力先で起動できず、元の設定に戻して再起動した) / 'dead'(元にも戻せず、DSPが止まっている)"""
+    global _dsp_output_current
+    import builtins as _bi
+    _HOME = os.path.expanduser("~")
+    _live_yml = f'{_HOME}/camilladsp_test/spatial_final.yml'
+    try:
+        with open(_live_yml, 'r') as _yf:
+            _orig_yml = _yf.read()
+    except Exception as _e:
+        terminal_print(f"❌ 現在のDSP設定を読めません（何も変更していません）: {_e}")
+        return 'write_failed'
+    _prev_out = _dsp_output_current
+    _prev_cnum = getattr(_bi, '_qji_usb_cnum', None)
+    _usb_prev = _usb_guard_status()
+    _bypass = (str(current_dsp_venue) == '0')   # バイパス(素通し)中はwobbleを動かさない(音場の設定が無いため)
+    _wobble_path = getattr(_bi, '_wobble_script_path', None)
+
+    def _restore_yml():
+        try:
+            with open(_live_yml, 'w') as _yf:
+                _yf.write(_orig_yml)
+        except Exception as _e2:
+            terminal_print(f"⚠️ 元のDSP設定の書き戻しに失敗しました: {_e2}")
+
+    def _launch():
+        """CamillaDSP(+wobble+ウォッチドッグ)を起動する。CamillaDSPが生きていれば True"""
+        _cdsp_log = open('/tmp/camilladsp.log', 'w')
+        _bi._cdsp_proc = subprocess.Popen(
+            ['camilladsp', _live_yml, '--port', '1234'],
+            stdout=_cdsp_log, stderr=_cdsp_log
+        )
+        time.sleep(3.0)
+        if _bi._cdsp_proc.poll() is not None:
+            return False
+        if (not _bypass) and _wobble_path and os.path.exists(_wobble_path):
+            _wobble_log = open('/tmp/wobble.log', 'w')
+            _bi._wobble_proc = subprocess.Popen(
+                ['python3', _wobble_path],
+                stdout=_wobble_log, stderr=_wobble_log
+            )
+            time.sleep(1.0)
+        else:
+            _bi._wobble_proc = None
+        _watchdog_log = open('/tmp/cdsp_watchdog.log', 'w')
+        _bi._watchdog_proc = subprocess.Popen(
+            ['python3', f'{_HOME}/camilladsp_test/cdsp_watchdog.py'],
+            stdout=_watchdog_log, stderr=_watchdog_log
+        )
+        return True
+
+    terminal_print("\n" + "=" * 60)
+    terminal_print("🔄 DSP出力デバイスの再認識（GUIから）")
+    terminal_print("=" * 60)
+    # 設定ファイルの書き換えは、DSPを止める前に済ませる(書き換えに失敗しても、DSPは動いたまま)
+    if not _write_dsp_output_device(_dac_device, _dac_info):
+        _restore_yml()
+        _dsp_output_current = _prev_out
+        terminal_print("❌ 出力先の書き換えに失敗しました（DSPはそのまま動かしています）")
+        return 'write_failed'
+    terminal_print("CamillaDSPを一旦停止します...")
+    shutdown_dsp()
+    if _launch():
+        _cnum = card_num_from_alsa_device(_dac_device)
+        _bi._qji_usb_cnum = _cnum   # 状態表示・再付与用に記録(端末の [X] と同じ)
+        if _cnum is not None:
+            try:
+                _pids = [_pr.pid for _pr in (getattr(_bi, '_cdsp_proc', None), getattr(_bi, '_wobble_proc', None))
+                         if _pr is not None]
+                optimize_usb_audio_output(_cnum, extra_pids=_pids)
+            except Exception as _e:
+                terminal_print(f"⚠️ USBノイズ対策の付与に失敗しました（再生は継続）: {_e}")
+        terminal_print(f"✅ DSPを再起動しました。新しい出力先: {_dac_device}")
+        return 'ok'
+
+    # ---- 新しい出力先で起動できなかった: 元の設定へ戻して再起動する ----
+    terminal_print(f"❌ {_dac_device} でCamillaDSPを起動できませんでした（/tmp/camilladsp.log を確認してください）。元の出力先へ戻します...")
+    shutdown_dsp()
+    _restore_yml()
+    _dsp_output_current = _prev_out
+    _bi._qji_usb_cnum = _prev_cnum
+    if _launch():
+        _reapply_usb_guard(_usb_prev)
+        terminal_print("↩️ 元の出力先でDSPを再起動しました")
+        return 'restored'
+    terminal_print("❌ 元の出力先でも起動できませんでした。DSPは停止しています。出力カードの接続を確認して、もう一度お試しください（または Qji を再起動してください）")
+    return 'dead'
+
+
+def _gui_api_dac_command(data):
+    """POST /cmd の dac_list / dac_set を処理する。戻り値は応答JSON用のdict。
+    dac_list: 出力先の候補を返す(読み取りだけ。何も止めない)
+    dac_set {key}: 一覧の key(または device 名)の出力先でDSPを再起動する。約5秒かかる(応答は完了後に返る)
+    result: ok / failed(error: write_failed / restored / dsp_down) / busy(別の切替中) / error(dsp_not_active / invalid_value / not_found / scan_failed)"""
+    action = data.get('action', '')
+    _out = lambda: _gui_output_state()
+    if not dsp_mode_active:
+        return {'result': 'error', 'error': 'dsp_not_active', 'output': _out()}
+    if action == 'dac_list':
+        try:
+            return {'result': 'ok', 'options': _gui_dac_options(), 'output': _out()}
+        except Exception as _e:
+            terminal_print(f"⚠️ 出力先の走査でエラー: {_e}")
+            return {'result': 'error', 'error': 'scan_failed', 'output': _out()}
+    _key = data.get('key')
+    if not isinstance(_key, str) or not _key.strip() or len(_key) > 200:
+        return {'result': 'error', 'error': 'invalid_value', 'output': _out()}
+    if not _DSP_SWITCH_LOCK.acquire(blocking=False):
+        return {'result': 'busy', 'output': _out()}
+    try:
+        _pre = _resolve_dac_arg(_scan_dac_list(), _key)
+        if not _pre:
+            return {'result': 'error', 'error': 'not_found', 'output': _out()}
+        _st = _gui_restart_dsp_output(_pre[0], _pre[1])
+        if _st == 'ok':
+            return {'result': 'ok', 'output': _out()}
+        return {'result': 'failed', 'error': {'dead': 'dsp_down'}.get(_st, _st), 'output': _out()}
+    except Exception as _e:
+        terminal_print(f"⚠️ GUI操作による出力カードの再設定でエラー: {_e}")
+        return {'result': 'failed', 'error': 'exception', 'output': _out()}
+    finally:
+        _DSP_SWITCH_LOCK.release()
 
 
 def _widen_pipe_buffer(pipe_obj, target_bytes=1048576):
@@ -4821,6 +7209,18 @@ def _reset_radio_preset() -> bool:
 
 
 def play_radio_stream(station):
+    """ラジオ再生(本体は _play_radio_stream_impl)。再生中の印(GUI補助アプリ用)を立てて、終わったら必ず消す薄いラッパー。"""
+    global _gui_radio_active, _gui_radio_now, _gui_radio_stop
+    with _GUI_MENU_LOCK:
+        _gui_radio_active, _gui_radio_now, _gui_radio_stop = True, dict(station), False
+    try:
+        _play_radio_stream_impl(station)
+    finally:
+        with _GUI_MENU_LOCK:
+            _gui_radio_active, _gui_radio_now, _gui_radio_stop = False, None, False
+
+
+def _play_radio_stream_impl(station):
     """
     指定されたラジオステーションをストリーミング再生する。
     _build_audio_filter_args を使用し、Air Particle Layer を含む全音場調整を適用。
@@ -4854,6 +7254,9 @@ def play_radio_stream(station):
 
     while restart_stream:
         restart_stream = False
+        if _gui_radio_stop:       # GUIから止める/切り替える依頼(接続前)
+            break
+        _gui_radio_restart_clear()   # これから組み立てるffmpegには、いまの current_filter_preset が反映される
         stop_playback  = False
         cleanup_processes()
 
@@ -5016,9 +7419,16 @@ def play_radio_stream(station):
             while time.time() < _prebuffer_deadline:
                 time.sleep(0.2)
                 print('.', end='', flush=True)
+                if _gui_radio_stop:
+                    break
                 if ffmpeg_proc.poll() is not None:
                     _early_fail = True
                     break
+
+            if _gui_radio_stop:       # GUIから止める/切り替える依頼(バッファリング中)
+                print("\n⏹  GUIの操作で停止します...")
+                _stop_log_threads.set()
+                return
 
             if _early_fail:
                 ret = ffmpeg_proc.poll()
@@ -5039,6 +7449,10 @@ def play_radio_stream(station):
             for i in range(20):
                 time.sleep(0.5)
                 print('.', end='', flush=True)
+                if _gui_radio_stop:   # GUIから止める/切り替える依頼(接続確認中)
+                    print("\n⏹  GUIの操作で停止します...")
+                    _stop_log_threads.set()
+                    return
                 ret = ffmpeg_proc.poll()
                 if ret is not None:
                     print(f"\n❌ ffmpegが終了しました (終了コード: {ret})")
@@ -5065,6 +7479,14 @@ def play_radio_stream(station):
             tty.setcbreak(sys.stdin.fileno())
 
             while ffmpeg_proc.poll() is None and aplay_proc.poll() is None:
+                if _gui_radio_stop:   # GUIから止める/切り替える依頼
+                    print("\n⏹  GUIの操作で停止します...")
+                    break
+                if _gui_radio_restart:   # GUIからのフィルター変更: 端末の [c] と同じく接続し直して反映
+                    _gui_radio_restart_clear()
+                    print("\n   🔄 [GUI] フィルター変更を反映するため、ラジオを接続し直します...")
+                    restart_stream = True
+                    break
                 if select.select([sys.stdin], [], [], 0.3)[0]:
                     key = sys.stdin.read(1).lower()
 
@@ -5159,7 +7581,7 @@ def play_radio_stream(station):
                         print(f"\n   🎵 再生継続中: {country} {name}")
                         print(f"   🏛️  {_fp_now2}  |  {_ctrl_hint}")
 
-            if not restart_stream:
+            if not restart_stream and not _gui_radio_stop:
                 if ffmpeg_proc.poll() is not None and aplay_proc.poll() is not None:
                     print("\n⚠️  ストリームが切断されました")
                     if _ffmpeg_log_lines:
@@ -5176,9 +7598,12 @@ def play_radio_stream(station):
             traceback.print_exc()
         finally:
             _stop_log_threads.set()
-            if old_settings is not None:
+            # 戻す先は、ffmpeg を起動する前に控えた端末設定(_normal_term)。ffmpeg は起動時に端末の設定を変え、
+            # 自分で終了するとき(配信が切れたとき等)は元に戻すので、起動後に控えた old_settings に戻すと raw のまま残ることがある
+            _restore_term = _normal_term if _normal_term is not None else old_settings
+            if _restore_term is not None:
                 try:
-                    termios.tcsetattr(sys.stdin, termios.TCSANOW, old_settings)
+                    termios.tcsetattr(sys.stdin, termios.TCSANOW, _restore_term)
                 except Exception:
                     pass
             try:
@@ -5546,23 +7971,266 @@ def _airplay_metadata_poller(stop_event):
     subprocess.run(['pkill', '-f', 'feh.*current_cover'], capture_output=True)
 
 
-def _stop_shairport_all():
-    """systemd サービス含め全ての shairport-sync インスタンスを停止する。"""
-    # systemd サービスとして動いている場合は stop（sudo 不要な場合もある）
-    subprocess.run(['sudo', 'systemctl', 'stop', 'shairport-sync'],
-                   capture_output=True)
+def _stop_system_shairport_service(report=False):
+    """OS側の shairport-sync サービス(apt が入れる systemd のサービスで、ポート 5000 を握る)が動いているときだけ止める。
+    以前は動いていなくても毎回 `sudo systemctl stop` を呼んでいたため、sudo の設定によっては(パスワード不要の設定や、
+    直前に sudo を使った記録が無い機器では)毎回パスワードを聞かれていた。いまは次の順で、必要なときだけ聞く:
+      ① サービスが止まっている → sudo を使わない(パスワードは聞かれない)
+      ② 動いている → まず `sudo -n`(パスワードを聞かない)で止める。パスワード不要/入力済みの機器はここで終わる
+      ③ パスワードが必要 → GUIから始めたときは、端末で待たずに理由を出して中止(report=True のとき)。
+         キーボードから始めたときは、従来どおり sudo でパスワードを聞く(1回だけ有効にする方法も案内する)
+    止められた(または止める必要がなかった)なら True、GUIから始めて止められなかったなら False。"""
+    try:
+        _active = subprocess.run(['systemctl', 'is-active', '--quiet', 'shairport-sync'],
+                                 capture_output=True, timeout=5).returncode == 0
+    except Exception:
+        _active = True            # 調べられないときは、従来どおり止めにいく
+    if not _active:
+        return True
+    try:
+        if subprocess.run(['sudo', '-n', 'systemctl', 'stop', 'shairport-sync'],
+                          capture_output=True, timeout=10).returncode == 0:
+            return True
+    except Exception:
+        pass
+    if _gui_receiver_auto:
+        if report:
+            _gui_receiver_fail('OSの shairport-sync サービスが動いていて、止めるには sudo のパスワードが必要です。'
+                               '端末で一度だけ「sudo systemctl disable --now shairport-sync」を実行してください(以後はパスワード不要)')
+        return False
+    print('\n   💡 OSの shairport-sync サービスが動いているため、止めるのに sudo のパスワードが必要です。')
+    print('      Qji は自分専用の shairport-sync を起動するので、AirPlay を Qji だけで使うなら、次を一度だけ実行すると')
+    print('      以後はパスワードを聞かれなくなります:  sudo systemctl disable --now shairport-sync')
+    subprocess.run(['sudo', 'systemctl', 'stop', 'shairport-sync'], capture_output=True)
+    return True
+
+
+def _stop_shairport_all(report=False):
+    """systemd サービス含め全ての shairport-sync インスタンスを停止する。
+    report=True(AirPlay の開始時)のとき、GUIから始めて止められなければ False を返す(理由は GUI に出る)。"""
+    _ok = _stop_system_shairport_service(report)
+    if not _ok and report:
+        return False              # 開始時にOSのサービスを止められない: 続けても使えないので中止(再起動中の呼び出しは、自分の shairport-sync を止めるために続ける)
     subprocess.run(['systemctl', '--user', 'stop', 'shairport-sync'],
                    capture_output=True)
     # プロセスを直接 kill
     subprocess.run(['pkill', '-f', 'shairport-sync'], capture_output=True)
     time.sleep(1.5)   # ポート 5000 の解放を待つ
+    return True
+
+
+# ===== ★★★ AirPlay 音場メモリー([m]) / 音場プリセット([e]) ★★★ =====
+# AirPlayは「曲」を持たないため、[e]→[m] の曲/アルバム記憶は使えない。
+# かわりに AirPlay 中の [m] で、いまの音場設定に名前(jazz 等)を付けて保存/呼び出し/削除する。
+# 保存するもの: [c] フィルター / [a] Air Particle・[h] 楽友協会 / DSP音場[1]〜[8] /
+#               [x] SIのEQ / [e] 音場プリセット(楽器・声楽・揺らぎ・音量連動)
+_AIRPLAY_FIELDS_PATH = os.path.expanduser('~/qji_airplay_fields.json')
+_APF_NAME_MAX = 30
+_airplay_active = False        # AirPlay受信ループの動作中(GUI補助アプリ用)
+_gui_airplay_restart = False   # GUIからの呼び出し後に、AirPlayループへ再起動を依頼する
+
+
+def _apf_load():
+    """保存済みの名前付き音場設定 {名前: 設定dict} を返す(順序は保存順)。壊れていたら退避して空から。"""
+    try:
+        with open(_AIRPLAY_FIELDS_PATH, 'r', encoding='utf-8') as f:
+            d = json.load(f)
+        if isinstance(d, dict) and isinstance(d.get('presets'), dict):
+            return {str(k): v for k, v in d['presets'].items() if isinstance(v, dict)}
+    except FileNotFoundError:
+        return {}
+    except Exception:
+        try:
+            os.replace(_AIRPLAY_FIELDS_PATH,
+                       _AIRPLAY_FIELDS_PATH + time.strftime('.broken-%Y%m%d-%H%M%S'))
+        except Exception:
+            pass
+    return {}
+
+
+def _apf_save(presets):
+    try:
+        tmp = _AIRPLAY_FIELDS_PATH + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump({'version': 1, 'presets': presets}, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, _AIRPLAY_FIELDS_PATH)
+        return True
+    except Exception:
+        return False
+
+
+def _airplay_ensure_si_params(force=False):
+    """AirPlayは曲ごとのSI設定が無いので、フィルター名から素の SI パラメーターを用意する。
+    force=True なら前のローカル曲のEQを持ち越さないよう作り直す。"""
+    if not (SI_AVAILABLE and _si_instance):
+        return None
+    if force or _si_instance.current_params is None:
+        try:
+            from filter_builder import params_from_preset
+            _map = {'musikverein': 'orchestra', 'piano': 'piano',
+                    'chamber': 'chamber', 'vocal': 'vocal', 'jazz': 'jazz'}
+            _si_instance.current_params = params_from_preset(
+                _map.get(current_filter_preset, 'default'))
+        except Exception as _e:
+            print(f'\n  ⚠️ SI初期化エラー: {_e}')
+    return _si_instance.current_params
+
+
+def _apf_capture(si):
+    """いまの音場設定を dict にまとめる。"""
+    rec = {'saved': time.strftime('%Y-%m-%d'),
+           'filter_preset': current_filter_preset,
+           'air_particle': bool(air_particle_layer),
+           'room_effects': bool(musikverein_room_effects),
+           'venue': (str(current_dsp_venue)
+                     if dsp_mode_active and str(current_dsp_venue) in tuple('12345678') else None),
+           'si_eq': {}, 'field': None}
+    p = getattr(si, 'current_params', None) if si else None
+    try:
+        rec['si_eq'] = {b: round(float(v), 2)
+                        for b, v in (getattr(p, 'eq', None) or {}).items()
+                        if isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) > 0.01}
+    except Exception:
+        rec['si_eq'] = {}
+    if _qjifield is not None and hasattr(_qjifield, 'snapshot'):
+        try:
+            rec['field'] = _qjifield.snapshot()
+        except Exception:
+            rec['field'] = None
+    return rec
+
+
+def _apf_summary(rec):
+    parts = [FILTER_PRESET_LABELS.get(rec.get('filter_preset'), str(rec.get('filter_preset', '?')))]
+    v = rec.get('venue')
+    if v:
+        parts.append(DSP_VENUE_LABELS.get(str(v), f'V{v}'))
+    f = rec.get('field')
+    if f is not None and _qjifield is not None and hasattr(_qjifield, 'snapshot_label'):
+        try:
+            parts.append('🎛 ' + _qjifield.snapshot_label(f))
+        except Exception:
+            pass
+    n = len(rec.get('si_eq') or {})
+    if n:
+        parts.append(f'SI-EQ {n}帯域')
+    return ' / '.join(parts)
+
+
+def _apf_apply(rec, si):
+    """保存した設定を現在の状態へ戻す(フィルター再構築はこの後の再起動で効く)。"""
+    global current_filter_preset, air_particle_layer, musikverein_room_effects
+    fp = rec.get('filter_preset')
+    if fp in _FILTER_PRESET_MAP:
+        current_filter_preset = fp
+    else:
+        print(f'   ⚠️ フィルター「{fp}」は現在の Qji にありません(フィルターは変更しません)')
+    if 'air_particle' in rec:
+        air_particle_layer = bool(rec['air_particle'])
+    if 'room_effects' in rec:
+        musikverein_room_effects = bool(rec['room_effects'])
+    v = rec.get('venue')
+    if v and str(v) in tuple('12345678'):
+        if not dsp_mode_active:
+            print('   ⚠️ DSPモードではないため、DSP音場の切替はスキップしました')
+        elif str(current_dsp_venue) != str(v):
+            if _switch_dsp_venue_from_stream_key(str(v)) is False:
+                print(f'   ⚠️ DSP音場 V{v} への切替に失敗しました')
+    p = _airplay_ensure_si_params()
+    if p is not None:
+        try:
+            p.eq = dict(rec.get('si_eq') or {})
+        except Exception as _e:
+            print(f'   ⚠️ SIのEQを戻せませんでした: {_e}')
+    f = rec.get('field')
+    if f is not None and _qjifield is not None and hasattr(_qjifield, 'apply_snapshot'):
+        try:
+            _qjifield.apply_snapshot(f)
+        except Exception as _e:
+            print(f'   ⚠️ 音場プリセットを戻せませんでした: {_e}')
+
+
+def _apf_readline(prompt):
+    """_si_readline は終了時に raw モードへ戻すので、AirPlay の cbreak に戻す。"""
+    try:
+        return _si_readline(prompt)
+    finally:
+        try:
+            tty.setcbreak(sys.stdin.fileno())
+            termios.tcflush(sys.stdin, termios.TCIFLUSH)
+        except Exception:
+            pass
+
+
+def _airplay_field_memory_menu():
+    """AirPlay の [m]: 名前付きの音場設定を 保存 / 呼び出し / 削除。
+    戻り値: True=設定を呼び出したのでストリーム(フィルター)の再起動が必要"""
+    si = _si_instance if SI_AVAILABLE else None
+    presets = _apf_load()
+    names = list(presets.keys())
+    print('\n┌─ 💾 AirPlay 音場メモリー ──────────────────────────')
+    if names:
+        for i, n in enumerate(names, 1):
+            print(f'│ {i:2d}. {n}   {_apf_summary(presets[n])}')
+    else:
+        print('│ (保存した音場設定はまだありません)')
+    print(f'├ いまの設定: {_apf_summary(_apf_capture(si))}')
+    print('│ [s]名前を付けて保存  [番号]呼び出し  [d番号]削除  [Enter]キャンセル')
+    print('└────────────────────────────────────────────────')
+    ans = _apf_readline('  選択 → ').strip().lower().replace(' ', '')
+    if not ans:
+        print('   (キャンセル)')
+        return False
+
+    if ans == 's':
+        name = ''.join(ch for ch in _apf_readline('  名前(例: jazz) → ') if ch.isprintable()).strip()
+        if not name:
+            print('   (キャンセル)')
+            return False
+        name = name[:_APF_NAME_MAX]
+        if name in presets:
+            if _apf_readline(f'  「{name}」は保存済みです。上書きしますか？ (y/Enter=しない) → ').strip().lower() != 'y':
+                print('   (キャンセル)')
+                return False
+        presets[name] = _apf_capture(si)
+        if _apf_save(presets):
+            print(f'   💾 「{name}」に保存しました: {_apf_summary(presets[name])}')
+        else:
+            print('   ⚠️ 保存に失敗しました')
+        return False
+
+    if ans.startswith('d') and ans[1:].isdigit():
+        idx = int(ans[1:]) - 1
+        if not (0 <= idx < len(names)):
+            print('   無効な番号です')
+            return False
+        n = names[idx]
+        if _apf_readline(f'  「{n}」を削除しますか？ (y/Enter=しない) → ').strip().lower() != 'y':
+            print('   (キャンセル)')
+            return False
+        presets.pop(n, None)
+        print(f'   🗑 「{n}」を削除しました' if _apf_save(presets) else '   ⚠️ 削除の保存に失敗しました')
+        return False
+
+    if ans.isdigit():
+        idx = int(ans) - 1
+        if not (0 <= idx < len(names)):
+            print('   無効な番号です')
+            return False
+        n = names[idx]
+        _apf_apply(presets[n], si)
+        print(f'   ✅ 「{n}」を呼び出しました: {_apf_summary(presets[n])}')
+        return True
+
+    print('   (該当なし)')
+    return False
 
 
 # ── AirPlay 用ファイアウォール(ufw)の案内 ────────────────────────────────
 # ufw が有効だと、AirPlay の接続・ジャケット(TCP 5000)は通るのに、音そのもの(UDP 6000〜6011)が
 # 遮断されて無音になることがある。iPhone/Mac は音を IPv6 リンクローカル(fe80::)で送ることが多く、
 # IPv4 だけ許可していても落ちる。起動時に ufw を調べ、足りないルールを案内する(設定は変更しない)。
-_FW_LANG = 'ja'    # 日本語版は 'ja' / 英語版(qji_en.py)は 'en'
+_FW_LANG = 'ja'    # 英語版(qji_en.py)では 'en'
 _FW_OFF_MARK = os.path.expanduser('~/.config/qji_ufw_airplay_notice_off')
 
 
@@ -5697,7 +8365,7 @@ def _airplay_firewall_notice():
         print('   ' + ('機器が見つからないときは `sudo ufw allow 5353/udp` も試してください。'
                         if ja else 'If the receiver is not found, also try `sudo ufw allow 5353/udp`.'))
         try:
-            _ans = input('   ' + ('[Enter] 続行 / [s] 設定済みなので今後この案内を表示しない: '
+            _ans = _recv_input('   ' + ('[Enter] 続行 / [s] 設定済みなので今後この案内を表示しない: '
                                   if ja else '[Enter] continue / [s] already configured, do not show this again: ')).strip().lower()
         except (EOFError, KeyboardInterrupt):
             _ans = ''
@@ -5716,15 +8384,20 @@ def play_airplay_stream():
     ── キー操作 ──
       [c] フィルター変更  [h] 楽友協会  [a] Air Particle
       [x] SI プリセット   [+/-] 音量    [q] 停止
+      [e] 音場プリセット(楽器・声楽・揺らぎ・音量連動)
+      [m] 音場メモリー(名前を付けて保存/呼び出し/削除。[c]のフィルター等も一緒に保存)
     """
     global stop_playback, current_processes
     global tinnitus_reduction_mode, musikverein_room_effects, air_particle_layer
     global current_filter_preset, CURRENT_VOLUME, musikverein_echo_mode
+    global _airplay_active, _gui_airplay_restart   # ★ GUI補助アプリ連携用
+    global _gui_receiver_stop, _gui_receiver_name
 
     # ── shairport-sync 確認 ───────────────────────────────────────────────
     if subprocess.run(['which', 'shairport-sync'], capture_output=True).returncode != 0:
         print('\n❌ shairport-sync が見つかりません。')
-        input('   [Enter] でメニューに戻ります...')
+        _gui_receiver_fail('shairport-sync が見つかりません(sudo apt install shairport-sync)')
+        _recv_input('   [Enter] でメニューに戻ります...')
         return
 
     # ── avahi-daemon 確認 ─────────────────────────────────────────────────
@@ -5732,7 +8405,8 @@ def play_airplay_stream():
                       capture_output=True).returncode != 0:
         print('\n⚠️  avahi-daemon が動いていません。')
         print('   sudo systemctl start avahi-daemon')
-        if input('   このまま続行しますか？ [y/N]: ').strip().lower() != 'y':
+        if _recv_input('   このまま続行しますか？ [y/N]: ', 'n').strip().lower() != 'y':
+            _gui_receiver_fail('avahi-daemon が動いていません(sudo systemctl start avahi-daemon を実行してください)')
             return
 
     # ── ファイアウォール(ufw)の案内(有効で、必要なルールが足りない/確認できないときだけ) ──
@@ -5744,14 +8418,16 @@ def play_airplay_stream():
         print('\n❌ ALSA ループバックデバイスが見つかりません。')
         print('   sudo modprobe snd-aloop  を実行してから再試行してください。')
         print('   永続化: /etc/modules に snd-aloop を追加')
-        input('   [Enter] でメニューに戻ります...')
+        _gui_receiver_fail('ALSA ループバックが見つかりません(sudo modprobe snd-aloop)')
+        _recv_input('   [Enter] でメニューに戻ります...')
         return
     loopback_play = f'hw:{loopback_card},0'   # shairport-sync 出力先
     loopback_cap  = f'hw:{loopback_card},1'   # ffmpeg 入力元
 
     # ── systemd サービス版を含め全インスタンスを停止 ─────────────────────
     print('\n🔄 既存の shairport-sync を停止中（systemd 含む）...')
-    _stop_shairport_all()
+    if not _stop_shairport_all(report=True):
+        return
 
     # ポート 5000 が解放されたか確認
     import socket
@@ -5765,9 +8441,20 @@ def play_airplay_stream():
 
     # ── デバイス名 ────────────────────────────────────────────────────────
     print(f'\n📡 AirPlay レシーバー名（デフォルト: {_AIRPLAY_DEVICE_NAME}）')
-    custom_name = input('   名前（そのままなら Enter）: ').strip()
+    custom_name = _recv_input('   名前（そのままなら Enter）: ').strip()
     device_name = custom_name if custom_name else _AIRPLAY_DEVICE_NAME
+    _gui_receiver_name = device_name
     _write_shairport_conf(device_name, loopback_card=loopback_card)
+
+    # ★ AirPlayは「曲」を持たない: 直前のローカル曲との紐づけと、持ち越しのSI-EQ/音場プリセットをリセット
+    try:
+        if _qjifield is not None and hasattr(_qjifield, 'detach_track'):
+            _qjifield.detach_track(reset=True)
+            if dsp_mode_active and current_dsp_venue:
+                _qjifield.set_venue(current_dsp_venue)
+        _airplay_ensure_si_params(force=True)
+    except Exception as _e:
+        print(f'   ⚠️ 音場の初期化エラー: {_e}')
 
     restart_stream  = True
     _keep_shairport = False   # フィルター変更時 True → shairport-sync の接続を維持
@@ -5784,6 +8471,7 @@ def play_airplay_stream():
     )
     _cover_thread.start()
 
+    _airplay_active = True   # ★ GUI補助アプリ用: AirPlay受信ループの動作中を示す
     try:
         while restart_stream:
             restart_stream = False
@@ -5796,6 +8484,17 @@ def play_airplay_stream():
             loudness_filter = 'loudnorm=I=-16:TP=-2.0:LRA=11,' if loudness_normalization else ''
             eq_filter       = get_equalizer_ffmpeg_filter()
             eq_part         = f'{eq_filter},' if eq_filter else ''
+            # ★ SIのEQ([x])と音場プリセットの楽器EQ([e])を合成(ローカル再生と同じ方式)
+            if SI_AVAILABLE and _si_instance and _si_instance.current_params:
+                try:
+                    _ap_eq_src = (_qjifield.params_with_scene(_si_instance.current_params)
+                                  if _qjifield is not None else _si_instance.current_params)
+                    _ap_eq_str = _si_get_eq_filters(_ap_eq_src)
+                except Exception as _e:
+                    print(f'   ⚠️ SIのEQ合成エラー: {_e}')
+                    _ap_eq_str = ''
+                if _ap_eq_str:
+                    eq_part = eq_part + _ap_eq_str + ','
             _fp_label       = FILTER_PRESET_LABELS.get(current_filter_preset, current_filter_preset)
 
             if musikverein_room_effects and air_particle_layer:
@@ -5869,9 +8568,14 @@ def play_airplay_stream():
             print(f'\n📡 AirPlay レシーバー起動: 「{device_name}」')
             print(f'   ループバック: {loopback_play} → {loopback_cap} → {output_device} ({_fmt_label})')
             print(f'   🏛️  {_fp_label}  |  Air Particle: {_space_label}')
-            _hint = ('[c]フィルター|[x]SIプリセット|[a]奏在|[h]楽友協会|[0]バイパス/[1-8]音場|[u/k/j/m]USB|[i]画像|[+/-]音量|[q]停止'
+            if _qjifield is not None and hasattr(_qjifield, 'current_label'):
+                try:
+                    print(f'   🎛 音場プリセット: {_qjifield.current_label()}')
+                except Exception:
+                    pass
+            _hint = ('[c]フィルター|[x]SIプリセット|[e]音場プリセット|[m]音場メモリー|[a]奏在|[h]楽友協会|[0]バイパス/[1-8]音場|[u/k/j/y]USB|[i]画像|[+/-]音量|[q]停止'
                      if SI_AVAILABLE else
-                     '[c]フィルター|[a]奏在|[h]楽友協会|[0]バイパス/[1-8]音場|[u/k/j/m]USB|[i]画像|[+/-]音量|[q]停止')
+                     '[c]フィルター|[e]音場プリセット|[m]音場メモリー|[a]奏在|[h]楽友協会|[0]バイパス/[1-8]音場|[u/k/j/y]USB|[i]画像|[+/-]音量|[q]停止')
             print(f'   {_hint}')
             print('=' * 60)
             print('⏳ iPhone / Mac で「Qji」を AirPlay 出力先に選択してください...')
@@ -5900,6 +8604,7 @@ def play_airplay_stream():
                         print('   sudo systemctl stop shairport-sync')
                         print('   sudo systemctl disable shairport-sync')
                         print('   詳細: journalctl -u shairport-sync -n 20')
+                        _gui_receiver_fail('shairport-sync を起動できませんでした(ポート 5000 が使用中の可能性: sudo systemctl stop shairport-sync)')
                         return
                     print(f'\n✅ 受信待機中 — 「{device_name}」を AirPlay で選択して再生してください')
                 else:
@@ -5941,6 +8646,19 @@ def play_airplay_stream():
 
                 _user_quit = False
                 while not _user_quit:
+                    # ── ★ GUIからの「受信を止めてメニューへ」([q] と同じ) ──
+                    if _gui_receiver_stop:
+                        _gui_receiver_stop = False
+                        print('\n⏹  [GUI] AirPlay 受信を停止します...')
+                        _user_quit = True
+                        break
+                    # ── ★ GUI補助アプリからの名前付き音場の呼び出し([m]の呼び出し後と同じ再起動) ──
+                    if _gui_airplay_restart:
+                        _gui_airplay_restart = False
+                        print('\n   🔄 [GUI] 音場設定を反映するため、AirPlay接続を維持して再起動します...')
+                        _keep_shairport = True
+                        restart_stream = True
+                        break
                     # ── キー入力チェック ──────────────────────────
                     if select.select([sys.stdin], [], [], 0.3)[0]:
                         key = sys.stdin.read(1).lower()
@@ -5984,9 +8702,50 @@ def play_airplay_stream():
                             else:
                                 print('\n⚠️ ジャケット画像が見つかりません')
 
-                        elif key in ('u', 'k', 'j', 'm', 'y'):
+                        elif key in ('u', 'k', 'j', 'y'):
                             # ★ USBノイズ対策の切替/状態表示（ストリームは止めない）
+                            # ※AirPlayでは [m] を音場メモリーに譲った(USB状態表示は [y])
                             _usb_guard_key_action(key)
+
+                        elif key == 'e':
+                            # ★ [e] 音場プリセット(楽器・声楽・揺らぎ・音量連動)。音は止めずにメニューを出し、
+                            #   楽器EQが変わったときだけ、AirPlay接続を維持してストリームを再起動する
+                            _eq_changed = False
+                            if _qjifield is None:
+                                print('\n   ⚠️ qji_field_ctl.py が見つかりません(~/qji/camilladsp_test/ に置くか、QjiDSPインストーラーで導入してください)')
+                            else:
+                                if not dsp_mode_active:
+                                    print('\n   ⚠️ DSPモードではないため、揺らぎ・音量連動は効きません(楽器EQのみ)')
+                                elif str(current_dsp_venue) not in ('7', '8'):
+                                    print('\n   ℹ️ 現在は V7/V8 ではないため、揺らぎ・音量連動は効きません([7]か[8]へ)')
+                                try:
+                                    _eq_changed = _qjifield.handle_two_stage_key(
+                                        _si_instance if SI_AVAILABLE else None, say=print)
+                                except Exception as _e:
+                                    print(f'\n   ⚠️ 音場プリセットエラー: {_e}')
+                                try: termios.tcflush(sys.stdin, termios.TCIFLUSH)
+                                except Exception: pass
+                            if _eq_changed:
+                                print('   🔄 楽器EQを反映するため、AirPlay接続を維持して再起動します...')
+                                _keep_shairport = True
+                                restart_stream = True
+                                break
+
+                        elif key == 'm':
+                            # ★ [m] 音場メモリー(名前を付けて保存/呼び出し/削除)。保存だけなら音は止めない
+                            _need_restart = False
+                            try:
+                                _need_restart = _airplay_field_memory_menu()
+                            except Exception as _e:
+                                print(f'\n   ⚠️ 音場メモリーエラー: {_e}')
+                            try:
+                                tty.setcbreak(sys.stdin.fileno())
+                                termios.tcflush(sys.stdin, termios.TCIFLUSH)
+                            except Exception: pass
+                            if _need_restart:
+                                _keep_shairport = True
+                                restart_stream = True
+                                break
 
                         elif key in ('0', '1', '2', '3', '4', '5', '6', '7', '8'):
                             # ★ [0]=DSPバイパス、[1]〜[8]=DSP音場をその場で切替（パイプラインは止めない）
@@ -6015,7 +8774,12 @@ def play_airplay_stream():
                                             _map.get(current_filter_preset, 'default'))
                                     except Exception as _e:
                                         print(f'\n  ⚠️ SI初期化エラー: {_e}')
-                                _si_do_preset_menu(); restart_stream = True
+                                _si_do_preset_menu()
+                                try:   # AirPlayは曲を持たない: xメニューが前のローカル曲へ結びつけた確定値を外す
+                                    if _qjifield is not None and hasattr(_qjifield, 'clear_si_override'):
+                                        _qjifield.clear_si_override()
+                                except Exception: pass
+                                restart_stream = True
                             elif key == 'x':
                                 print('\n  ⚠️ Sonia Intelligence が無効です')
                                 restart_stream = True
@@ -6127,6 +8891,8 @@ def play_airplay_stream():
                     _stop_shairport_all()
 
     finally:
+        _airplay_active = False
+        _gui_airplay_restart = False
         # ── カバーアートスレッド停止 ─────────────────────────────────────
         _cover_stop.set()
         _cover_thread.join(timeout=3.0)
@@ -6474,12 +9240,14 @@ def play_gmediarender_stream():
     global stop_playback, current_processes
     global tinnitus_reduction_mode, musikverein_room_effects, air_particle_layer
     global current_filter_preset, CURRENT_VOLUME, musikverein_echo_mode
+    global _gui_receiver_stop, _gui_receiver_name   # ★ GUIから開始・停止するため
 
     # ── gmediarender 確認 ─────────────────────────────────────────────────
     if subprocess.run(['which', 'gmediarender'], capture_output=True).returncode != 0:
         print('\n❌ gmediarender が見つかりません。')
         print('   sudo apt install gmediarender  でインストールしてください。')
-        input('   [Enter] でメニューに戻ります...')
+        _gui_receiver_fail('gmediarender が見つかりません(sudo apt install gmediarender)')
+        _recv_input('   [Enter] でメニューに戻ります...')
         return
 
     # ── ALSA ループバック確認 ─────────────────────────────────────────────
@@ -6488,7 +9256,8 @@ def play_gmediarender_stream():
         print('\n❌ ALSA ループバックデバイスが見つかりません。')
         print('   sudo modprobe snd-aloop  を実行してから再試行してください。')
         print('   永続化: /etc/modules に snd-aloop を追加')
-        input('   [Enter] でメニューに戻ります...')
+        _gui_receiver_fail('ALSA ループバックが見つかりません(sudo modprobe snd-aloop)')
+        _recv_input('   [Enter] でメニューに戻ります...')
         return
     loopback_play = f'hw:{loopback_card},0'   # gmediarender 出力先
     loopback_cap  = f'hw:{loopback_card},1'   # arecord 入力元
@@ -6499,8 +9268,9 @@ def play_gmediarender_stream():
 
     # ── デバイス名 ────────────────────────────────────────────────────────
     print(f'\n📡 UPnP/DLNA レシーバー名（デフォルト: {_GMRENDER_DEVICE_NAME}）')
-    custom_name = input('   名前（そのままなら Enter）: ').strip()
+    custom_name = _recv_input('   名前（そのままなら Enter）: ').strip()
     device_name = custom_name if custom_name else _GMRENDER_DEVICE_NAME
+    _gui_receiver_name = device_name
 
     restart_stream  = True
     _keep_gmrender  = False   # フィルター変更時 True → gmediarender 接続を維持
@@ -6631,7 +9401,8 @@ def play_gmediarender_stream():
                     if gmrender_proc.poll() is not None:
                         print(f'\n❌ gmediarender 起動失敗（終了コード: {gmrender_proc.returncode}）')
                         print('   ログ: /tmp/qji_gmediarender.log')
-                        input('   [Enter] でメニューに戻ります...')
+                        _gui_receiver_fail('gmediarender を起動できませんでした(ログ: /tmp/qji_gmediarender.log)')
+                        _recv_input('   [Enter] でメニューに戻ります...')
                         return
                     # ★★★ 診断用: gmediarenderが実際にどのポートでlistenしているかを記録 ★★★
                     # --port 49494 を指定しても、gmediarenderのビルドによっては
@@ -6715,6 +9486,10 @@ def play_gmediarender_stream():
                        arecord_proc.poll()  is None and
                        ffmpeg_proc.poll()   is None and
                        aplay_proc.poll()    is None):
+                    if _gui_receiver_stop:       # ★ GUIからの「受信を止めてメニューへ」([q] と同じ)
+                        _gui_receiver_stop = False
+                        print('\n⏹  [GUI] UPnP/DLNA 受信を停止します...')
+                        break
                     if select.select([sys.stdin], [], [], 0.3)[0]:
                         key = sys.stdin.read(1).lower()
 
@@ -6885,7 +9660,8 @@ def radio_menu():
         if choice.isdigit():
             idx = int(choice) - 1
             if 0 <= idx < len(RADIO_STATIONS):
-                play_radio_stream(RADIO_STATIONS[idx])
+                if _gui_radio_run(RADIO_STATIONS[idx]):
+                    break     # GUIの「止める/メニューに戻る/別の音源」で止まった → 局メニューにも留まらずメイン画面へ
                 # 再生終了後もメニューに留まる
             else:
                 print("⚠️ 無効な番号です")
@@ -7317,9 +10093,10 @@ musicaplayerg27.py - Part 3/4
 
 # ===== 選曲・検索機能 =====
 
-def get_available_options(mode='composer'):
-    """データベース内の利用可能な選択肢を取得"""
-    db = safe_load_database()
+def get_available_options(mode='composer', db=None):
+    """データベース内の利用可能な選択肢を取得。db を渡すとそれを使う(GUIの候補API用。省略時は従来どおり読み込む)"""
+    if db is None:
+        db = safe_load_database()
     if not db:
         return []
 
@@ -7700,9 +10477,10 @@ def get_tracks_by_mood(mood_name, limit=200):
     return tracks[:limit]
 
 
-def get_tracks_by_keyword(keyword, limit=200, debug=False):
-    """キーワードで楽曲を全フィールドから検索"""
-    db = safe_load_database()
+def get_tracks_by_keyword(keyword, limit=200, debug=False, db=None):
+    """キーワードで楽曲を全フィールドから検索(db を渡すと、そのDBを使う。省略時は従来どおり読み込む)"""
+    if db is None:
+        db = safe_load_database()
     if not db:
         return []
 
@@ -7874,9 +10652,10 @@ def match_track_with_filters(track, filters):
     return True
 
 
-def get_tracks_by_filters(filters, limit=200):
-    """複数条件(filters)に一致するトラックを返す"""
-    db = safe_load_database()
+def get_tracks_by_filters(filters, limit=200, db=None):
+    """複数条件(filters)に一致するトラックを返す(db を渡すと、そのDBを使う。省略時は従来どおり読み込む)"""
+    if db is None:
+        db = safe_load_database()
     if not db:
         return []
 
@@ -8681,6 +11460,9 @@ def display_album_covers_with_feh(album_covers, keep_browser_open=False, existin
         
         try:
             while selected_index is None:
+                if _gui_jacket_abort:   # GUI補助アプリからの依頼 → 選択を待たずに戻る
+                    print("\n🖥️ [GUI] メインメニューに戻ります")
+                    break
                 if next_album_selection:
                     num = next_album_selection.pop(0)
                     candidate = num - 1
@@ -8735,7 +11517,7 @@ def display_album_covers_with_feh(album_covers, keep_browser_open=False, existin
         return None, None
 
 
-def get_recently_added_folders(n=10):
+def get_recently_added_folders(n=10, quiet=False):
     """
     MUSIC_DIRSの中から最近追加されたアルバムフォルダを最大n個返す。
     ★高速化版★ 2段階方式:
@@ -8744,6 +11526,7 @@ def get_recently_added_folders(n=10):
     さらに重複パスを除去してスキャンを最小化。
     ~/A のような明示指定フォルダは必ずPhase2対象に含める。
     """
+    _say = (lambda *a, **k: None) if quiet else print   # GUI用: 表示なしで使える
     EXPAND_ROOTS = {'/media', '/mnt', os.path.expanduser('~/Desktop')}
 
     # Step0: MUSIC_DIRSを展開しつつ重複・包含関係を除去
@@ -8772,7 +11555,7 @@ def get_recently_added_folders(n=10):
         if not dominated:
             search_dirs.append(d)
 
-    print(f"  📂 スキャン対象: {len(search_dirs)}ドライブ")
+    _say(f"  📂 スキャン対象: {len(search_dirs)}ドライブ")
 
     # Phase1: フォルダmtime(stat1回)だけで候補を絞る
     PHASE1_CANDIDATE_MULT = 8
@@ -8796,7 +11579,7 @@ def get_recently_added_folders(n=10):
     )
     top_candidate_folders = [f for f, _ in sorted_by_dir_mtime[:n * PHASE1_CANDIDATE_MULT]]
 
-    print(f"  🔍 Phase1候補: {len(top_candidate_folders)}フォルダ → Phase2で詳細チェック")
+    _say(f"  🔍 Phase1候補: {len(top_candidate_folders)}フォルダ → Phase2で詳細チェック")
 
     # Phase2: 候補フォルダのみファイルctimeを確認
     folder_ctimes = {}
@@ -8821,7 +11604,7 @@ def get_recently_added_folders(n=10):
             folder_ctimes[folder] = newest_ctime
 
     if not folder_ctimes:
-        print("  ⚠️ Phase2で音楽フォルダが見つからず。全体スキャンにフォールバック...")
+        _say("  ⚠️ Phase2で音楽フォルダが見つからず。全体スキャンにフォールバック...")
         for search_dir in search_dirs:
             for root, dirs, files in os.walk(search_dir):
                 newest_ctime = 0.0
@@ -8903,6 +11686,7 @@ def select_recently_added_jacket_mode(n=10):
 
     browser_process = None
 
+    _gui_jacket_loop_begin()   # GUI補助アプリ: このループの最中も、GUIの to_menu / source を受け付ける
     try:
         selected_index, browser_proc = display_album_covers_with_feh(
             album_covers,
@@ -8940,9 +11724,18 @@ def select_recently_added_jacket_mode(n=10):
                 print(f"💡 再生中にブラウザで次のアルバムをクリックできます")
 
             # ★ 開始曲番号の選択
+            if _gui_jacket_abort:   # GUI補助アプリから「メニューに戻る/別の音源」の依頼があった
+                print("\n🖥️ [GUI] メインメニューに戻ります")
+                break
             folder_tracks = ask_start_track(folder_tracks)
+            if _gui_jacket_abort:   # GUI補助アプリから「メニューに戻る/別の音源」の依頼があった
+                print("\n🖥️ [GUI] メインメニューに戻ります")
+                break
 
             play_music_with_mode_switching({'mode': 'folder', 'tracks': folder_tracks})
+            if _gui_jacket_abort:   # GUI補助アプリから「メニューに戻る/別の音源」の依頼があった
+                print("\n🖥️ [GUI] メインメニューに戻ります")
+                break
 
             print("\n" + "=" * 60)
             print("✅ アルバム再生が完了しました")
@@ -8982,6 +11775,10 @@ def select_recently_added_jacket_mode(n=10):
             max_timeout = 3000
 
             while timeout_counter < max_timeout:
+                if _gui_jacket_abort:   # GUI補助アプリからの依頼 → 待ち画面を抜けてメインに戻る
+                    print("\n🖥️ [GUI] メインメニューに戻ります")
+                    user_quit = True
+                    break
                 if select.select([sys.stdin], [], [], 0.1)[0]:
                     try:
                         choice = sys.stdin.readline().strip()
@@ -9055,6 +11852,7 @@ def select_recently_added_jacket_mode(n=10):
         next_album_selection.clear()
         web_selection_result = None
         print("✅ 最新アルバム選択モード終了完了\n")
+        _gui_jacket_loop_end()   # GUI補助アプリ: ジャケット選曲ループの終了
 
 
 def select_album_by_cover_image_loop(mode='all', filters=None):
@@ -9109,6 +11907,7 @@ def select_album_by_cover_image_loop(mode='all', filters=None):
             except:
                 break
     
+    _gui_jacket_loop_begin()   # GUI補助アプリ: このループの最中も、GUIの to_menu / source を受け付ける
     try:
         # 初回の選択
         selected_index, browser_proc = display_album_covers_with_feh(
@@ -9143,10 +11942,19 @@ def select_album_by_cover_image_loop(mode='all', filters=None):
                 print(f"💡 再生中にブラウザで次のアルバムをクリックできます")
             
             # ★ 開始曲番号の選択
+            if _gui_jacket_abort:   # GUI補助アプリから「メニューに戻る/別の音源」の依頼があった
+                print("\n🖥️ [GUI] メインメニューに戻ります")
+                break
             folder_tracks = ask_start_track(folder_tracks)
+            if _gui_jacket_abort:   # GUI補助アプリから「メニューに戻る/別の音源」の依頼があった
+                print("\n🖥️ [GUI] メインメニューに戻ります")
+                break
             
             # 再生開始
             play_music_with_mode_switching({'mode': 'folder', 'tracks': folder_tracks})
+            if _gui_jacket_abort:   # GUI補助アプリから「メニューに戻る/別の音源」の依頼があった
+                print("\n🖥️ [GUI] メインメニューに戻ります")
+                break
             
             print("\n" + "=" * 60)
             print("✅ アルバム再生が完了しました")
@@ -9191,6 +11999,10 @@ def select_album_by_cover_image_loop(mode='all', filters=None):
             max_timeout = 3000
             
             while timeout_counter < max_timeout:
+                if _gui_jacket_abort:   # GUI補助アプリからの依頼 → 待ち画面を抜けてメインに戻る
+                    print("\n🖥️ [GUI] メインメニューに戻ります")
+                    user_quit = True
+                    break
                 # キーボード入力チェック
                 if select.select([sys.stdin], [], [], 0.1)[0]:
                     try:
@@ -9288,6 +12100,7 @@ def select_album_by_cover_image_loop(mode='all', filters=None):
         web_selection_result = None
         
         print("✅ ジャケット選択モード終了完了\n")
+        _gui_jacket_loop_end()   # GUI補助アプリ: ジャケット選曲ループの終了
         print("💡 メニューが表示されるまで少しお待ちください...")
 
 
@@ -12410,6 +15223,10 @@ def keyboard_listener():
     # ★ 修正: setraw()を呼ぶ前にターミナル設定を保存（より安全）
     try:
         old_settings = termios.tcgetattr(sys.stdin)
+        # ★ すでに raw の状態(前のキー入力スレッドがまだ生きている等)を「元の設定」として覚えると、
+        #   終了時にその raw を復元してしまい、ターミナルが元に戻らなくなる。ふつうの状態の設定があれば、そちらを使う。
+        if not (old_settings[3] & termios.ICANON) and _TERM_BASELINE is not None:
+            old_settings = _TERM_BASELINE
     except Exception:
         old_settings = None
     try:
@@ -12902,6 +15719,24 @@ def create_concat_file_for_gapless(tracks, temp_dir):
 
     return concat_file_path
 
+def _gapless_track_bounds(batch_tracks):
+    """ギャップレス再生の「各曲の終わりの累計秒」を返す(曲の追跡用)。
+    タグから長さが取れない曲が1つでもあれば None(その場合、曲の追跡はせず、最初の曲のままにする)。"""
+    bounds = []
+    total = 0.0
+    for _t in batch_tracks:
+        try:
+            _a = File(_t.get('path', ''))
+            _ln = float(_a.info.length)
+        except Exception:
+            return None
+        if not (_ln > 0):
+            return None
+        total += _ln
+        bounds.append(total)
+    return bounds
+
+
 def play_tracks_gapless(tracks, start_index=0):
     """
     ギャップレス再生で複数の曲を連続再生
@@ -12915,6 +15750,7 @@ def play_tracks_gapless(tracks, start_index=0):
     """
     global stop_playback, current_processes, next_track_requested, prev_track_requested
     global current_playing_track, gapless_current_index, current_image_path
+    global _gapless_restart_index, replay_requested
     
     if not tracks or start_index >= len(tracks):
         return start_index
@@ -13107,70 +15943,113 @@ def play_tracks_gapless(tracks, start_index=0):
         current_processes['ffmpeg'] = ffmpeg_proc
         current_processes['aplay'] = aplay_proc
         
-        # 曲の進行を追跡(簡易版)
+        # 曲の進行を追跡する。ギャップレスは1本のffmpegに全曲をつなぐので、曲の切れ目は直接は分からない。
+        # そこで、各曲の長さ(タグの値)を足し合わせ、再生開始からの経過時間で「いま何曲目か」を見積もる
+        # (数百ミリ秒ほどの誤差あり。以前は先頭の曲のまま動かず、曲名・ジャケット・GUIの表示が最初の曲に固定されていた)。
+        _gl_t0 = time.time()
         gapless_current_index = start_index
-        
+        _gl_bounds = _gapless_track_bounds(batch_tracks)
+        _gl_shown = [0]
+
+        def _gl_halt():
+            """ffmpeg/aplay を止め、終わるのを待つ(次の再生を始めるとき、ALSAデバイスがまだ使用中にならないように)"""
+            _gain_relay_stop.set()
+            # ffmpeg は即時に止める(ゲイン中継の経路では、読み手が先に居なくなると、ffmpegが書き込みで詰まり、
+            # SIGTERMでは終わらないことがある)。aplay は通常どおり終了を依頼する。
+            try:
+                ffmpeg_proc.kill()
+            except Exception:
+                pass
+            try:
+                aplay_proc.terminate()
+            except Exception:
+                pass
+            for _p in (ffmpeg_proc, aplay_proc):
+                try:
+                    _p.wait(timeout=2)
+                except Exception:
+                    try:
+                        _p.kill()
+                    except Exception:
+                        pass
+            try:
+                if _gapless_ffmpeg_log is not subprocess.DEVNULL:
+                    _gapless_ffmpeg_log.close()
+            except Exception:
+                pass
+
+        def _gl_show(_i):
+            """バッチ内の _i 番目の曲を「いまの曲」にする(曲情報・ジャケット)"""
+            global gapless_current_index, current_playing_track, current_image_path
+            _g = start_index + _i
+            if _g >= len(tracks):
+                return
+            gapless_current_index = _g
+            _tr = tracks[_g]
+            current_playing_track = _tr
+            _tp = _tr.get('path', '')
+            try:
+                update_track_info(_tp, mode=current_playback_mode, track_num=_g + 1, total_tracks=len(tracks))
+            except Exception:
+                pass
+            if _tp:
+                _img = find_cover_image_safe(_tp)
+                if _img and _img != current_image_path:
+                    _old = current_processes.get('feh')
+                    current_processes['feh'] = show_cover_image(_img)
+                    current_image_path = _img
+                    if _old and _old.poll() is None:
+                        # 新しい画像が出てから古い方を閉じる(曲の切れ目で、ジャケットが一瞬消えないように)
+                        def _close_later(_pp=_old):
+                            time.sleep(0.5)
+                            try:
+                                _pp.terminate()
+                            except Exception:
+                                pass
+                        threading.Thread(target=_close_later, daemon=True).start()
+
+        _gl_show(0)
+
         # プロセスの完了を待つ(ユーザー操作も監視)
         while ffmpeg_proc.poll() is None:
             time.sleep(0.1)
-            
-            # 現在再生中の曲の画像を表示(簡易実装)
-            if gapless_current_index < len(tracks):
-                current_track = tracks[gapless_current_index]
-                current_playing_track = current_track
-                
-                # ジャケット画像の表示
-                track_path = current_track.get('path', '')
-                if track_path:
-                    image_path = find_cover_image_safe(track_path)
-                    if image_path and image_path != current_image_path:
-                        # 画像を更新
-                        if current_processes['feh'] and current_processes['feh'].poll() is None:
-                            try:
-                                current_processes['feh'].terminate()
-                            except:
-                                pass
-                        current_processes['feh'] = show_cover_image(image_path)
-                        current_image_path = image_path
-            
+
+            # 経過時間から、いまの曲を見積もる(曲が変わったときだけ表示を更新)
+            if _gl_bounds:
+                _pos = time.time() - _gl_t0 - RECLOCKER_SILENCE_MS / 1000.0
+                _i = 0
+                while _i < len(_gl_bounds) - 1 and _pos >= _gl_bounds[_i]:
+                    _i += 1
+                if _i != _gl_shown[0]:
+                    _gl_shown[0] = _i
+                    _gl_show(_i)
+
             # ユーザー操作チェック
             if stop_playback:
-                _gain_relay_stop.set()
-                ffmpeg_proc.terminate()
-                aplay_proc.terminate()
-                try:
-                    if _gapless_ffmpeg_log is not subprocess.DEVNULL:
-                        _gapless_ffmpeg_log.close()
-                except Exception:
-                    pass
+                _gl_halt()
                 return gapless_current_index
-            
+
+            # 次へ・前へ・再読込: 全体を止めて、その曲から再開する(再開は呼び出し側のループが行う)
             if next_track_requested:
-                # スキップ機能は実装が複雑なため、現在は全体を停止
                 next_track_requested = False
-                _gain_relay_stop.set()
-                ffmpeg_proc.terminate()
-                aplay_proc.terminate()
-                try:
-                    if _gapless_ffmpeg_log is not subprocess.DEVNULL:
-                        _gapless_ffmpeg_log.close()
-                except Exception:
-                    pass
-                return min(gapless_current_index + 1, len(tracks) - 1)
-            
+                _gl_halt()
+                _gapless_restart_index = gapless_current_index + 1
+                return _gapless_restart_index
+
             if prev_track_requested:
-                # 前の曲へ戻る(全体を停止して再開始)
                 prev_track_requested = False
-                _gain_relay_stop.set()
-                ffmpeg_proc.terminate()
-                aplay_proc.terminate()
-                try:
-                    if _gapless_ffmpeg_log is not subprocess.DEVNULL:
-                        _gapless_ffmpeg_log.close()
-                except Exception:
-                    pass
-                return max(0, gapless_current_index - 1)
-        
+                _gl_halt()
+                _gapless_restart_index = max(0, gapless_current_index - 1)
+                return _gapless_restart_index
+
+            if replay_requested:
+                # [r]・[w]・[e]の再読込・[s]保存後などの「いまの曲を頭から」。フィルター等を作り直して同じ曲から再開する
+                replay_requested = False
+                _gl_halt()
+                _gapless_restart_index = gapless_current_index
+                print("🔄 同じ曲を最初から再生します")
+                return _gapless_restart_index
+
         # プロセスの終了待ち
         ffmpeg_proc.wait()
         aplay_proc.wait()
@@ -13180,6 +16059,11 @@ def play_tracks_gapless(tracks, start_index=0):
                 _gapless_ffmpeg_log.close()
         except Exception:
             pass
+
+        # ★ [q]やGUIの停止は、別スレッドが先にffmpegを止めることがある。その場合にここまで来ると、
+        #   下の「全曲再生完了」と同じ扱いになり、GUIの予約が「次のアルバム」へ進んでしまっていた。
+        if stop_playback:
+            return gapless_current_index
 
         # ★ ffmpegが異常終了していた場合、それまで「全曲再生完了」と
         #   同じ扱いになっていた（returncodeを見ていなかったため）。
@@ -13234,10 +16118,75 @@ def play_tracks_gapless(tracks, start_index=0):
         current_processes['aplay'] = None
 
 
+def _term_note_baseline():
+    """ターミナルがふつうの状態(行入力モード)のときに、その設定を覚えておく。"""
+    global _TERM_BASELINE
+    try:
+        _a = termios.tcgetattr(sys.stdin)
+        if _a[3] & termios.ICANON:
+            _TERM_BASELINE = _a
+    except Exception:
+        pass
+
+
+def _kb_reap_previous(timeout=1.5):
+    """前の再生のキー入力スレッドがまだ生きていれば、終わるのを待つ。
+    ギャップレス再生が終わった直後に次の再生(予約のアルバムなど)が始まると、stop_playback が
+    先に False へ戻されて、前のスレッドが終わらないまま2本のキー入力スレッドが重なり、
+    ターミナルが raw のまま戻らなくなる(q も Enter も効かなくなる)のを防ぐ。"""
+    global _kb_thread_ref, stop_playback
+    _th = _kb_thread_ref
+    if _th is not None and _th.is_alive() and _th is not threading.current_thread():
+        stop_playback = True
+        try:
+            _th.join(timeout=timeout)
+        except Exception:
+            pass
+        if _th.is_alive():
+            print("⚠️ 前のキー入力スレッドが終了しませんでした(続行します)")
+    _kb_thread_ref = None
+
+
+def _kb_session_teardown(kb_thread, saved_term):
+    """再生の後始末: キー入力スレッドの終了を待ち、ターミナルをふつうの状態に戻し、残った入力を捨てる。
+    通常再生とギャップレス再生の両方から呼ぶ(以前はギャップレス側だけ、この後始末が抜けていた)。"""
+    global _kb_thread_ref
+    try:
+        kb_thread.join(timeout=0.5)
+    except Exception:
+        pass
+    _target = saved_term if (saved_term is not None and (saved_term[3] & termios.ICANON)) else _TERM_BASELINE
+    if _target is None:
+        _target = saved_term
+    if _target is not None:
+        try:
+            termios.tcsetattr(sys.stdin, termios.TCSANOW, _target)
+        except Exception:
+            pass
+    try:
+        termios.tcflush(sys.stdin, termios.TCIFLUSH)
+    except Exception:
+        pass
+    if _kb_thread_ref is kb_thread and not kb_thread.is_alive():
+        _kb_thread_ref = None
+
+
 def play_music_with_mode_switching(initial_playlist):
+    """音楽再生(フォルダーモード切替対応)。GUI補助アプリ用に「ローカル再生の最中」フラグを立てるラッパー。"""
+    global _gui_play_session
+    _gui_play_session = True
+    try:
+        return _play_music_with_mode_switching_impl(initial_playlist)
+    finally:
+        _gui_play_session = False
+
+
+def _play_music_with_mode_switching_impl(initial_playlist):
     """音楽再生(フォルダーモード切替対応)"""
     global stop_playback, next_track_requested, prev_track_requested, mode_change_requested
     global current_playback_mode, current_folder_tracks, current_playlist, replay_requested  # ★★★ replay_requestedを追加 ★★★
+    global _gui_play_natural_end, _gapless_restart_index, _kb_thread_ref
+    _gui_play_natural_end = False   # GUI補助アプリ: 「リストの最後まで再生して終わった」ときだけ True にする(q・GUIの停止では False のまま)
     
     # ★★★ 曲情報表示スレッドを開始 ★★★
     start_info_display()
@@ -13266,6 +16215,8 @@ def play_music_with_mode_switching(initial_playlist):
         print(f"🎧 フォルダ内の曲を順番に再生します")
     
     print(f"💡 再生中に [q] でメニューに戻ります")
+    _kb_reap_previous()      # 前の再生のキー入力スレッドが残っていれば、終わるのを待つ
+    _term_note_baseline()    # ふつうの状態のターミナル設定を覚える(終了時の復元の保険)
     stop_playback = False
     next_track_requested = False
     prev_track_requested = False
@@ -13282,6 +16233,7 @@ def play_music_with_mode_switching(initial_playlist):
 
     _kb_thread = threading.Thread(target=keyboard_listener, daemon=True)
     _kb_thread.start()
+    _kb_thread_ref = _kb_thread
     if VOICE_RECOGNITION_AVAILABLE and VOICE_RECOGNITION_ENABLED:
         threading.Thread(target=voice_listener, daemon=True).start()
     elif VOICE_RECOGNITION_AVAILABLE and not VOICE_RECOGNITION_ENABLED:
@@ -13291,14 +16243,33 @@ def play_music_with_mode_switching(initial_playlist):
     if folder_mode_start and gapless_mode_enabled:
         print("\n🎵 ギャップレス再生モードで再生します")
         try:
-            last_index = play_tracks_gapless(initial_playlist, start_index=0)
-            print(f"\n✅ ギャップレス再生が完了しました ({last_index}曲再生)")
+            _gl_start = 0
+            last_index = 0
+            while True:
+                _gapless_restart_index = None
+                last_index = play_tracks_gapless(initial_playlist, start_index=_gl_start)
+                # スキップ[n]・戻る[b]・再読込[r]などは、続きの曲から再開する(以前は、その場でメニューに戻っていた)
+                if _gapless_restart_index is not None and not stop_playback:
+                    if _gapless_restart_index >= len(initial_playlist):
+                        last_index = len(initial_playlist)    # 最後の曲で次へ → 通常再生と同じく、全曲再生の扱い
+                        break
+                    _gl_start = max(0, _gapless_restart_index)
+                    continue
+                break
+            if last_index >= len(initial_playlist):    # 全曲を最後まで再生した(停止では、これより小さい値が返る)
+                print(f"\n✅ ギャップレス再生が完了しました ({last_index}曲再生)")
+                _gui_play_natural_end = True
+            else:
+                print("\n⏹ ギャップレス再生を終了しました")
         except KeyboardInterrupt:
             print("\n⏸️ 再生を停止しました")
             stop_playback = True
         finally:
             stop_playback = True
             cleanup_processes()
+            # ★ 通常再生と同じ後始末(キー入力スレッドの終了待ち・ターミナルの復元・残った入力の破棄)。
+            #   以前はこの枝だけ抜けていて、直後に次の再生が始まるとターミナルが raw のまま戻らなくなることがあった。
+            _kb_session_teardown(_kb_thread, _saved_term)
             if current_playback_mode == 'folder':
                 current_playback_mode = 'tempo'
                 current_folder_tracks = []
@@ -13307,6 +16278,7 @@ def play_music_with_mode_switching(initial_playlist):
     # ★★★ 通常再生モード（従来の動作） ★★★
     try:
         current_track_index = 0
+        folder_return_index = None   # [f]/GUIでフォルダー再生に切り替えたとき、元のプレイリストで聴いていた位置(終わったらここに戻る)
         # ★ 修正: current_playlist をメモリ上のトラック辞書の実体に紐付ける。
         # base_playlist は shallow copy なので辞書オブジェクトは共有される。
         # これにより change_filter_preset 等がトラック辞書を更新すると
@@ -13324,6 +16296,7 @@ def play_music_with_mode_switching(initial_playlist):
                 # ★★★ 修正: フォルダモードの場合は終了する ★★★
                 if current_playback_mode == 'folder' and folder_mode_start:
                     print("📁 フォルダ内の全曲再生が完了しました")
+                    _gui_play_natural_end = True
                     stop_playback = True
                     break
                 elif current_playback_mode == 'folder':
@@ -13331,14 +16304,16 @@ def play_music_with_mode_switching(initial_playlist):
                     current_playback_mode = 'tempo'
                     current_folder_tracks = []
                     playlist = base_playlist
-                    current_track_index = 0
-                    print("📁 フォルダー再生完了、元のプレイリストに戻ります")
+                    current_track_index = folder_return_index if (folder_return_index is not None and 0 <= folder_return_index < len(base_playlist)) else 0
+                    folder_return_index = None
+                    print("📁 フォルダー再生完了、元のプレイリストに戻ります(中断した曲の頭から続けます)")
                     if not playlist:
                         stop_playback = True
                         break
                 else:
                     # 通常モードで曲が終了
                     print("✅ プレイリストの全曲再生が完了しました")
+                    _gui_play_natural_end = True
                     stop_playback = True
                     break
 
@@ -13355,9 +16330,12 @@ def play_music_with_mode_switching(initial_playlist):
             if mode_change_requested:
                 mode_change_requested = False
                 if current_playback_mode == 'folder':
+                    if folder_return_index is None and not folder_mode_start:
+                        folder_return_index = current_track_index   # 中断した曲の位置を覚えておく
                     current_track_index = 0
                     playlist = current_folder_tracks.copy()
                 else:
+                    folder_return_index = None
                     current_track_index = 0
                     playlist = base_playlist
                 continue
@@ -13384,15 +16362,17 @@ def play_music_with_mode_switching(initial_playlist):
                 if folder_mode_start:
                     # ジャケット選択から開始したフォルダモードは終了
                     print("📁 フォルダ内の全曲再生が完了しました")
+                    _gui_play_natural_end = True
                     stop_playback = True
                     break
                 else:
                     # [f]キーで切り替えたフォルダモードは元に戻る
                     current_playback_mode = 'tempo'
                     current_folder_tracks = []
-                    current_track_index = 0
+                    current_track_index = folder_return_index if (folder_return_index is not None and 0 <= folder_return_index < len(base_playlist)) else 0
+                    folder_return_index = None
                     playlist = base_playlist
-                    print("📁 フォルダー再生完了、元のプレイリストに戻ります")
+                    print("📁 フォルダー再生完了、元のプレイリストに戻ります(中断した曲の頭から続けます)")
 
     except KeyboardInterrupt:
         print("\n⏸️ 再生を停止しました")
@@ -13403,20 +16383,8 @@ def play_music_with_mode_switching(initial_playlist):
         # ★ 修正: keyboard_listenerスレッドの終了を待ち（最大0.5秒）、
         # その後ターミナルを確実に復元する。
         # これにより rawモードのままreadline()が呼ばれるフリーズを防ぐ。
-        try:
-            _kb_thread.join(timeout=0.5)
-        except Exception:
-            pass
-        if _saved_term is not None:
-            try:
-                termios.tcsetattr(sys.stdin, termios.TCSANOW, _saved_term)
-            except Exception:
-                pass
-        # バッファに残った入力を捨てる
-        try:
-            termios.tcflush(sys.stdin, termios.TCIFLUSH)
-        except Exception:
-            pass
+        # (ギャップレス再生側と共通の後始末)
+        _kb_session_teardown(_kb_thread, _saved_term)
         # フォルダモードをリセット
         if current_playback_mode == 'folder':
             current_playback_mode = 'tempo'
@@ -13768,12 +16736,29 @@ def dsp_venue_menu():
 def interactive_mode():
     """インタラクティブモード(ジャケット画像選曲対応)"""
     global output_device, current_playback_mode, current_audio_preset, current_gain_preset, loudness_normalization, tinnitus_reduction_mode, gapless_mode_enabled, upsampling_target_rate, musikverein_room_effects, air_particle_layer, CURRENT_VOLUME, musikverein_echo_mode, current_filter_preset
+    global _gui_receiver_kind, _gui_receiver_auto, _gui_receiver_stop   # ★ AirPlay/DLNA をGUIから開始・停止するため
 
-    db = safe_load_database()
-    if db is None:
-        return
+    if not os.path.exists(DATABASE_FILE):
+        # ★ 音楽ライブラリー(データベース)が未作成でも、ラジオ・Qobuz・SoundCloud・YouTube Music・AirPlay・DLNA は使える
+        print("\nℹ️ 音楽ライブラリー(データベース)がまだ作られていません。")
+        print("   ローカル音源の再生には、Qji本体の「音楽ライブラリー構築」が必要です。")
+        print("   ラジオ・Qobuz・SoundCloud・YouTube Music・AirPlay・DLNA は、このまま使えます。")
+        if os.environ.get('QJI_NO_LIBRARY_OK') == '1':      # QjiDSP コントロールから起動したとき(確認済み)
+            _nolib_ans = 'y'
+        else:
+            try:
+                _nolib_ans = input("\n   このままQjiを使いますか？ [Y/n]: ").strip().lower()
+            except EOFError:
+                _nolib_ans = 'n'
+        if _nolib_ans in ('n', 'no', 'いいえ'):
+            return
+        db = []
+    else:
+        db = safe_load_database()
+        if db is None:
+            return
 
-    print(f"\n==== 拡張版音楽再生システム (出力: {output_device}) ====")
+    print(f"\n==== 拡張版音楽再生システム QjiDSP v{QJIDSP_VERSION} (出力: {output_device}) ====")
 
     # ★★★ Now Playingミラーサーバーを自動起動 ★★★
     start_now_playing_server()
@@ -13841,7 +16826,7 @@ def interactive_mode():
         print("💡 再生中に [q] を押すとこのメニューに戻ります")
 
         try:
-            choice = input("\n選択 (0-9, J, N, M, R, P, K, A, G, L, T, W, V, F, E, Z, U, QB, S, Y, AP, DL, D, X, Q): ").strip().lower()
+            choice = _gui_menu_input("\n選択 (0-9, J, N, M, R, P, K, A, G, L, T, W, V, F, E, Z, U, QB, S, Y, AP, DL, D, X, Q): ").strip().lower()
 
             if choice == '0':
                 print("\n🎵 全曲ランダム再生モード")
@@ -13854,6 +16839,10 @@ def interactive_mode():
                     play_music_with_mode_switching(playlist)
                 else:
                     print("⚠️ データベースが読み込めませんでした")
+                continue
+
+            elif choice == _GUI_SRC_SENTINEL:   # ★ GUI補助アプリから条件を指定した音源(テンポ/作曲家/演奏者/指揮者/ジャンル/ムード)
+                _gui_play_conditional_source()
                 continue
 
             elif choice == 'a':
@@ -14557,11 +17546,19 @@ def interactive_mode():
                 continue
 
             elif choice == 'ap':  # ★★★ AirPlay レシーバー ★★★
-                play_airplay_stream()
+                _gui_receiver_kind, _gui_receiver_stop = 'airplay', False
+                try:
+                    play_airplay_stream()
+                finally:
+                    _gui_receiver_kind, _gui_receiver_auto = None, False
                 continue
 
             elif choice == 'dl':  # ★★★ UPnP/DLNA レシーバー ★★★
-                play_gmediarender_stream()
+                _gui_receiver_kind, _gui_receiver_stop = 'dlna', False
+                try:
+                    play_gmediarender_stream()
+                finally:
+                    _gui_receiver_kind, _gui_receiver_auto = None, False
                 continue
 
             elif choice == 'p':  # ★★★ プリセット管理 ★★★
@@ -14662,6 +17659,7 @@ def interactive_mode():
     cleanup_processes()
     # ★ os._exit() は atexit ハンドラを実行しないため、ここで明示的にDSPを停止する
     shutdown_dsp()
+    _gui_api_remove_info()  # ★ os._exit() では atexit が走らないため、終了時にここで接続情報を消す
     print("✅ システムを正常に終了しました")
     # ★★★ サウンドデバイス等の内部スレッドによるハングを防ぐため強制終了 ★★★
     os._exit(0)
@@ -14670,6 +17668,7 @@ def interactive_mode():
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser(description="拡張版音楽再生システム (ジャケット画像選曲対応)")
+    parser.add_argument('--version', action='version', version=f'QjiDSP {QJIDSP_VERSION}')
     parser.add_argument('--tempo', type=int, help='テンポ(BPM)を直接指定して再生 (単独または併用)')
     parser.add_argument('--tempo-tol', type=int, default=10, help='テンポ許容範囲(±BPM) (デフォルト10)')
     parser.add_argument('--composer', type=str, help='作曲家名を指定して再生 (単独または併用)')
@@ -14682,14 +17681,36 @@ if __name__ == "__main__":
     parser.add_argument('--mic-device', type=int, help='マイクデバイスIDを手動指定')
     parser.add_argument('--no-voice', dest='voice', action='store_false',
                         help='音声認識を無効化して起動 (マイク不使用)')
+    parser.add_argument('--dsp', type=str, choices=['1', '2', '3', '4', '5', '6', '7', '8'],
+                        help='DSPモードをこの音場(1〜8)で非対話起動 (Loopbackを自動選択。GUI補助アプリ用)')
+    parser.add_argument('--dac', type=str,
+                        help='DSPの出力先DAC(一覧の番号、または plughw:2,0 などのdevice名)。--dsp と併用')
+    parser.add_argument('--list-dacs', action='store_true',
+                        help='DSPの出力先DAC候補をJSONで表示して終了 (GUI補助アプリ用)')
     parser.set_defaults(voice=True)
     args = parser.parse_args()
+
+    if args.list_dacs:
+        _lst = _scan_dac_list()
+        print(json.dumps([{'key': _k, 'device': _v['device'], 'name': _v['name'], 'type': _v['type']}
+                          for _k, _v in sorted(_lst.items())], ensure_ascii=False))
+        sys.exit(0)
 
     try:
         # --no-voice 指定時はコマンドラインで即座に無効化
         if not args.voice:
             VOICE_RECOGNITION_ENABLED = False
             print("🔇 音声認識: 無効化 (--no-voice)")
+
+        # ★ --dsp 指定時は、ALSA Loopback を自動で出力デバイスにする（対話の出力カード選択を省く）
+        if args.dsp and not args.device:
+            _lb_dev = _find_loopback_device()
+            if _lb_dev:
+                args.device = _lb_dev
+                print(f"🎛️  --dsp {args.dsp}: Loopback({_lb_dev}) を自動選択しました")
+            else:
+                print("⚠️ ALSA Loopback が見つからないため --dsp を無視し、通常の対話選択に進みます")
+                args.dsp = None
 
         if args.device:
             output_device = args.device
@@ -14748,8 +17769,16 @@ if __name__ == "__main__":
             }
             # ★ Loopback選択時はDSPモードの使用が前提のため、「DSPなしで起動」は
             #   選択肢として提示しない（音が出ない矛盾した状態を防ぐ）。
-            #   1〜8のいずれかを選ぶまでループする。
+            #   1〜6のいずれかを選ぶまでループする。
             _dsp_choice = ''
+            if args.dsp:  # ★ 起動引数(--dsp)による非対話指定。必要なファイルが無ければ、通常の対話選択へ戻る
+                _pre = str(args.dsp)
+                _pre_missing = [_p for _p in (_yml_map.get(_pre), _wobble_map.get(_pre)) if _p and not os.path.exists(_p)]
+                if _pre in _yml_map and not _pre_missing:
+                    _dsp_choice = _pre
+                    print(f"🎛️  --dsp 指定: v{_pre} で起動します")
+                else:
+                    print(f"⚠️ --dsp {_pre} に必要なファイルが見つからないため、通常の対話選択に進みます")
             while _dsp_choice not in _yml_map:
                 print("\n" + "=" * 60)
                 print("🎛️  3D DSPモードが検出されました")
@@ -14790,7 +17819,14 @@ if __name__ == "__main__":
                 # ★ DAC一覧の取得・選択・yml書き換えは共通関数を使う
                 #   （「DSP出力デバイスの再認識」メニューと処理を共通化するため）
                 _dac_list = _scan_dac_list()
-                _dac_device, _dac_info = _select_dac_interactive(_dac_list)
+                _dac_pre = _resolve_dac_arg(_dac_list, args.dac)
+                if _dac_pre:  # ★ 起動引数(--dac)による非対話指定
+                    _dac_device, _dac_info = _dac_pre
+                    print(f"🔊 --dac 指定: {_dac_device}  ({_dac_info.get('name', '')})")
+                else:
+                    if args.dac:
+                        print(f"⚠️ --dac {args.dac} が見つからないため、通常の対話選択に進みます")
+                    _dac_device, _dac_info = _select_dac_interactive(_dac_list)
                 _write_dsp_output_device(_dac_device, _dac_info)
 
                 _cdsp_log = open('/tmp/camilladsp.log', 'w')

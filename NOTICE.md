@@ -21,6 +21,10 @@
 > → Qji（無償・オープンソースのGitHub配布）はこの条件に合致すると考えられます。
 > ただし出典が推測に基づくため、可能であれば波形を照合するか、Voxengo配布元へ直接ご確認いただくことをおすすめします。
 
+### `sonia_intelligence/`（Sonia Intelligence）
+
+ジャンル適応型EQ・音響空間・プリセットを扱う、作者自身のコードです。本リポジトリの他のコードと同じMITライセンスです。
+
 ## 依存ライブラリのライセンス（参考）
 
 pip等でインストールされる外部ライブラリは、それぞれのライセンスに従います。本リポジトリのコードはこれらを
@@ -35,6 +39,10 @@ pip等でインストールされる外部ライブラリは、それぞれの�
 | ytmusicapi | MIT |
 | Vosk | Apache-2.0 |
 | deno | MIT |
+| Pillow | HPND（MIT-CMU系） |
+| numpy | BSD-3-Clause |
+| qrcode | BSD |
+| tkinter（Python標準／python3-tk） | Python Software Foundation License |
 | shairport-sync | 複数ライセンス（詳細は本家リポジトリを参照） |
 
 > `mutagen` はGPLv2+ですが、ソースコード自体は同梱せず、pip経由の別インストールとして案内しています。
