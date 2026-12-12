@@ -293,9 +293,19 @@ def save_settings(d):
         pass
 
 
+def _match_topmost(top, parent):
+    """親ウィンドウが最前面のとき、ダイアログも最前面にする(親より後ろに隠れて、操作できなくなるのを防ぐ)"""
+    try:
+        if parent.winfo_toplevel().attributes('-topmost'):
+            top.attributes('-topmost', True)
+    except Exception:
+        pass
+
+
 def choose_dialog(parent, title, text, choices, width=470):
     """ボタンが複数あるダイアログ。choices = [(ラベル, 値, 強調するか), ...]。選んだ値、閉じたときは None を返す。"""
     top = tk.Toplevel(parent)
+    _match_topmost(top, parent)
     top.title(title)
     top.configure(bg=PANEL)
     top.transient(parent)
@@ -331,6 +341,7 @@ def choose_dialog(parent, title, text, choices, width=470):
 def ask_text_dialog(parent, title, text, maxlen=30):
     """1行の文字入力ダイアログ。入力した文字列、取り消したときは None を返す。"""
     top = tk.Toplevel(parent)
+    _match_topmost(top, parent)
     top.title(title)
     top.configure(bg=PANEL)
     top.transient(parent)
@@ -379,6 +390,7 @@ def ask_text_dialog(parent, title, text, maxlen=30):
 def ask_station_dialog(parent, title='ラジオ局を追加'):
     """名前・URL・説明(任意)を入れるダイアログ。{'name','url','description'}、取り消したときは None を返す。"""
     top = tk.Toplevel(parent)
+    _match_topmost(top, parent)
     top.title(title)
     top.configure(bg=PANEL)
     top.transient(parent)
@@ -487,6 +499,9 @@ class App:
         root.title(WINDOW_TITLE)
         root.configure(bg=BG)
         root.minsize(560, 0)
+        # 既定で、ほかのウィンドウより手前に表示する(ヘッダーのチェックで切り替え。設定は gui_settings.json の topmost に保存)
+        self.topmost_var = tk.BooleanVar(value=bool(self.settings.get('topmost', True)))
+        self._apply_topmost()
         self._style()
         self._build()
         self._load_dacs_async()
@@ -601,6 +616,10 @@ class App:
         self._label(head, 'QjiDSP コントロール', bg=BG, size=15, bold=True).pack(side='left')
         self.conn_lbl = self._label(head, '', bg=BG, fg=SUB)
         self.conn_lbl.pack(side='right')
+        self.topmost_chk = tk.Checkbutton(head, text='📌 最前面', variable=self.topmost_var, command=self._toggle_topmost,
+                                          bg=BG, fg=SUB, selectcolor=BTN, activebackground=BG, activeforeground=FG,
+                                          highlightthickness=0, bd=0, cursor='hand2', font=('TkDefaultFont', 10))
+        self.topmost_chk.pack(side='right', padx=(0, 14))
         # Qjiを終了する(接続中だけ表示)。終了してもこのアプリは開いたまま、「① 起動」からまた始められる
         self.quit_btn = self._button(head, '■ Qjiを終了', self.on_quit_qji, pady=2)
         self.quit_requested = False
@@ -951,6 +970,19 @@ class App:
         self.quit_requested = True
         self.quit_ts = time.time()
         self.send_cmd('quit')
+
+    def _apply_topmost(self):
+        """ウィンドウを最前面にする/戻す。ウィンドウマネージャーが対応していない環境では、何も起きない(エラーにしない)"""
+        try:
+            self.root.attributes('-topmost', bool(self.topmost_var.get()))
+        except Exception:
+            pass
+
+    def _toggle_topmost(self):
+        self._apply_topmost()
+        self.settings['topmost'] = bool(self.topmost_var.get())
+        save_settings(self.settings)
+        self.set_status('常に最前面にしました。' if self.topmost_var.get() else '最前面をやめました(ほかのウィンドウの後ろに回れます)。')
 
     def choose_qji(self):
         p = filedialog.askopenfilename(title='qji.py を選んでください', filetypes=[('Python', '*.py')])
@@ -3309,6 +3341,7 @@ class App:
     def _jk_tracks_dialog(self, a, r):
         self.set_status('')
         top = tk.Toplevel(self.root)
+        _match_topmost(top, self.root)
         self.jk_dialog = top
         top.title('開始曲を選ぶ')
         top.configure(bg=PANEL)
