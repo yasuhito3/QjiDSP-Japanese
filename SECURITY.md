@@ -32,6 +32,7 @@ QjiDSP is a music player developed by an individual and released free of charge.
 - **管理者(root)で起動しないでください。** 管理者権限が必要なのは、インストーラーを実行するときだけです。
 - **ダウンロードは、公式のリポジトリから**行ってください。
 - **認証情報:** Qobuz などのトークンは、`~/.config/` の設定ファイル(自分だけが読める権限)に保存されます。他の人に見せないでください。漏れた可能性があるときは、パスワードの変更や、トークンの再発行をしてください。
+- **Last.fm のAPIキー**も、同じく `~/.config/qji_lastfm.json` にだけ保存してください。プログラムの中や GitHub などには書かないでください。公開してしまったときは、https://www.last.fm/api/account/create で新しいAPIアカウントを作って新しいキーに入れ替え、古いキーは使わないでください（https://www.last.fm/api/accounts に古いアカウントを削除する操作があれば、それで削除してください）。
 
 ### 免責
 
@@ -66,6 +67,7 @@ Only the latest release. If you are on an older version, please update.
 - **Do not run QjiDSP as root.** Administrator rights are needed only when running the installer.
 - **Download only from the official repository.**
 - **Credentials:** tokens for services such as Qobuz are stored in a config file under `~/.config/` (readable only by you). Do not show it to anyone. If it may have leaked, change your password or reissue the token.
+- **Last.fm API key:** keep it only in `~/.config/qji_lastfm.json`. Never write it into source code or publish it on GitHub. If it was exposed, create a new API account at https://www.last.fm/api/account/create, switch to the new key, and stop using the old one (if https://www.last.fm/api/accounts offers a way to delete the old account, use it).
 
 ### Disclaimer
 

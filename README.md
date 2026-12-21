@@ -245,6 +245,23 @@ Qobuz は、曲の選択は従来のブラウザー画面で行い、コント�
 
 
 
+### Last.fm（ライブラリー構築のムード判定を強化・任意）
+
+音楽ライブラリー構築のとき、Last.fm のAPIキーがあると、ムード判定の精度が上がります。キーが無くても、ライブラリー構築は動きます（判定の精度が下がるだけです）。
+
+1. https://www.last.fm/api/account/create でAPIキー（32桁の英数字）を取得します。
+2. 次のコマンドで、自分のパソコンだけに保存します。
+
+```bash
+mkdir -p ~/.config
+echo '{"api_key": "ここにAPIキー"}' > ~/.config/qji_lastfm.json
+chmod 600 ~/.config/qji_lastfm.json
+```
+
+`~/qji/config_examples/qji_lastfm.json.example` に、書き方の見本があります。
+
+> ⚠️ **APIキーを、プログラムの中や GitHub に書かないでください。** キーは `~/.config/qji_lastfm.json` だけに保存します。もし公開してしまったときは、https://www.last.fm/api/account/create で新しいAPIアカウントを作って新しいキーに入れ替え、古いキーは使わないでください（https://www.last.fm/api/accounts に古いアカウントを削除する操作があれば、それで削除してください）。
+
 ### YouTube Music（ライブラリ連携）
 
 「いいね」した曲やライブラリへアクセスする場合のみ、ブラウザ認証を設定してください。
@@ -441,6 +458,8 @@ SoundCloud の再生は `yt-dlp` に頼っていないため、`yt-dlp` が古�
 ├── qji_soundcloud_browser.py   # SoundCloud ブラウザUI
 ├── qji_ytmusic.py              # YouTube Music モジュール
 ├── qji_ytmusic_browser.py      # YouTube Music ブラウザUI
+├── config_examples/
+│   └── qji_lastfm.json.example # Last.fm APIキー設定の見本（実際のキーは ~/.config/ に保存）
 ├── camilladsp_test/
 │   ├── spatial_final.yml       # 現在有効なDSP設定（起動時に生成）
 │   ├── wobble_v1〜v5.py        # 揺らぎLFOスクリプト

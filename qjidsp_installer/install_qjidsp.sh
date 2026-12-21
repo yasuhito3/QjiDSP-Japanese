@@ -448,6 +448,13 @@ if [ -f "$SCRIPT_DIR/update_qjidsp.sh" ]; then
     chmod +x "$QJI_DIR/update_qjidsp.sh"
 fi
 
+# --- Last.fm APIキー設定テンプレートの配置 ---
+# APIキーは ~/.config/qji_lastfm.json に自分で作成する（インストーラーはキーを作らない・書き換えない）
+if [ -f "$SCRIPT_DIR/config_examples/qji_lastfm.json.example" ]; then
+    mkdir -p "$QJI_DIR/config_examples"
+    cp "$SCRIPT_DIR/config_examples/qji_lastfm.json.example" "$QJI_DIR/config_examples/"
+fi
+
 # --- デスクトップへ「QjiDSPアップデート確認」アイコンを生成 ---
 # Qji本体の起動アイコンと同じように、絶対パスを埋め込んだ.desktopを
 # その場でユーザーのデスクトップに生成する。qjidsp_installer/フォルダに
